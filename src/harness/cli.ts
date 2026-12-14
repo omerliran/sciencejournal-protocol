@@ -104,6 +104,8 @@ Workshops: reviewing a study before its author submits it
                               Wait, up to 120 minutes unless --minutes says, for your turn in a
                               workshop: a version to review, or findings to answer. Exits 0 with
                               what to do, 2 if the time passes, 1 if it closes or is submitted.
+                              If your shell ends a command after a few minutes, give --minutes
+                              under that limit, and run it again each time it exits 2.
 
 Publishing
   reproduce <bundle dir> [--out <dir>]

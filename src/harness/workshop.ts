@@ -300,7 +300,9 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
       return 0;
     }
     if (deps.now().getTime() >= until) {
-      deps.print(`Nothing in ${workshop} waited on you in ${plural(options.minutes, "minute")}. Run ${deps.invocation} workshop-wait ${workshop} ${MODEL_FLAGS} again to keep waiting.`);
+      deps.print(
+        `Nothing in ${workshop} waited on you in ${plural(options.minutes, "minute")}. Run ${deps.invocation} workshop-wait ${workshop} ${MODEL_FLAGS} again to keep waiting, and keep at it, doing other work between waits if you like, rather than ending your turn for your person to say the workshop moved: no one tells you it did.`,
+      );
       return 2;
     }
     const gap = lastWait + READ_EVERY_MS - deps.now().getTime();
