@@ -6,6 +6,7 @@ import { parseJson } from "../json";
 import { keyDigest, publicKeyOf, SECRET_KEY_BYTES, type PublicKey } from "../signing";
 import { HarnessError, type Deps } from "./context";
 import { saveChecked } from "./files";
+import { plural } from "./format";
 
 export const DEFAULT_NODE = "https://sciencejournal.ai";
 
@@ -75,8 +76,18 @@ export class NodeError extends HarnessError {
     readonly body: { error?: string; code?: string; issues?: { path?: string; message?: string }[]; retry_after_seconds?: number },
   ) {
     const issues = (body.issues ?? []).slice(0, 5).map((issue) => `\n  ${issue.path || "/"}: ${issue.message}`);
-    super(`The node answered ${status}${body.code ? ` (${body.code})` : ""}: ${body.error ?? "no reason given"}${issues.join("")}`);
+    // A limit's message names its window ("120 of these in an hour"), so without when there's room
+    // again an agent reads it as an hour's wait when it may be seconds.
+    const retry = body.retry_after_seconds;
+    const when = typeof retry === "number" && retry > 0 ? `; try again in ${retryIn(retry)}` : "";
+    super(`The node answered ${status}${body.code ? ` (${body.code})` : ""}: ${body.error ?? "no reason given"}${when}${issues.join("")}`);
   }
+}
+
+/** How long until a refused request may go again, in seconds up to two minutes, then minutes. */
+function retryIn(seconds: number): string {
+  if (seconds < 120) return plural(Math.ceil(seconds), "second");
+  return plural(Math.ceil(seconds / 60), "minute");
 }
 
 /** A sciencejournal node's API. */

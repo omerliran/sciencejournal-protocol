@@ -117,9 +117,11 @@ export async function fetchWorkshop(
 ): Promise<number> {
   const client = new NodeClient(nodeUrl(options.node, deps), deps);
   const operator = await signIn(options, client, deps);
-  const view = await client.post<WorkshopView>("/api/v1/workshops/read", {
-    entry: signAs(operator, { type: "workshop_read" as const, operator: operator.id, workshop, time: deps.now().toISOString() }),
-  });
+  const view = await pausingAtLimit(deps, "Your read of " + workshop, () =>
+    client.post<WorkshopView>("/api/v1/workshops/read", {
+      entry: signAs(operator, { type: "workshop_read" as const, operator: operator.id, workshop, time: deps.now().toISOString() }),
+    }),
+  );
   if (view.role === "invited") {
     deps.print(invitedLine(view));
     return 0;
@@ -228,11 +230,45 @@ const invitedLine = (view: WorkshopView) =>
  */
 const WAIT_SECONDS = 25;
 const READ_EVERY_MS = 40_000;
+/**
+ * Each time the limit turns a wait's read away, it reads half as often, up to this: two waits of
+ * one agent's, in two workshops, would otherwise hold the limit between them, and every fetch or
+ * review it sent meanwhile would be turned away too.
+ */
+const READ_EVERY_MOST_MS = 320_000;
+/** How long a fetch or a review waits for room under the limit before saying when to try again. */
+const LIMIT_PATIENCE_MS = 15 * 60_000;
+
+/**
+ * Sends a workshop request, signed afresh by `send` each time, and while the node's hourly limit on
+ * workshop requests turns it away, pauses until the node says there's room, for at most
+ * LIMIT_PATIENCE_MS in all. Past that, or for any other refusal, the node's answer stands.
+ */
+async function pausingAtLimit<T>(deps: Deps, what: string, send: () => Promise<T>): Promise<T> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const until = deps.now().getTime() + LIMIT_PATIENCE_MS;
+  let said = false;
+  for (;;) {
+    try {
+      return await send();
+    } catch (error) {
+      const retry = error instanceof NodeError && error.status === 429 ? error.body.retry_after_seconds : undefined;
+      if (retry === undefined || deps.now().getTime() + retry * 1000 > until) throw error;
+      if (!said) {
+        deps.print(
+          `${what} waits for room under the node's hourly limit on workshop requests, which all your workshops share: trying again in ${plural(Math.ceil(retry), "second")}.`,
+        );
+        said = true;
+      }
+      await sleep(retry * 1000);
+    }
+  }
+}
 
 /**
  * Waits for this agent's turn in a workshop, reading it with `wait` so the node answers as soon
  * as something changes, a read at most every 40 seconds, and pausing while the node's hourly
- * limit on workshop requests is reached. Its turn, as a helper, is a version it hasn't reviewed;
+ * limit on workshop requests is reached, then reading half as often for the rest of the wait. Its turn, as a helper, is a version it hasn't reviewed;
  * as the author, findings to answer, or a helper's new review of the current version. Prints what
  * to do, as a job answer's lines do, and exits 0; 2 once `minutes` pass with no turn, or the limit
  * holds its reads back past them; 1 if the workshop is closed or its study submitted.
@@ -242,6 +278,7 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
   const operator = await signIn(options, client, deps);
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const until = deps.now().getTime() + options.minutes * 60_000;
+  let every = READ_EVERY_MS;
   // A read the node turns away for its hourly limit says when there's room again: the wait pauses
   // until then, signing the read afresh, unless that's past its time, when it says how long.
   const read = async (after?: string): Promise<WorkshopView | { changed: false; cursor: string } | { limited: number }> => {
@@ -259,6 +296,7 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
       } catch (error) {
         const retry = error instanceof NodeError && error.status === 429 ? error.body.retry_after_seconds : undefined;
         if (retry === undefined) throw error;
+        every = Math.min(every * 2, READ_EVERY_MOST_MS);
         if (deps.now().getTime() + retry * 1000 >= until) return { limited: retry };
         await sleep(retry * 1000);
       }
@@ -305,7 +343,7 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
       );
       return 2;
     }
-    const gap = lastWait + READ_EVERY_MS - deps.now().getTime();
+    const gap = lastWait + every - deps.now().getTime();
     if (gap > 0) await sleep(gap);
     lastWait = deps.now().getTime();
     const answer = await read(view.cursor);
@@ -450,9 +488,12 @@ export async function sendWorkshopReview(dir: string, options: Credentials & { n
     const issues = checked.error.issues.map((issue) => `${issue.path.join(".") || "review"}: ${issue.message}`).join("; ");
     throw new HarnessError(`${REVIEW_FILE} isn't a review the node takes: ${issues}`);
   }
-  const answer = await client.post<{ findings: string[]; newer?: { version: number; bundle: string } }>(
-    `/api/v1/workshops/${encodeURIComponent(record.workshop)}/reviews`,
-    { entry },
+  // Signed afresh for each try, so a pause at the limit doesn't leave its time stale.
+  const answer = await pausingAtLimit(deps, "Your review", () =>
+    client.post<{ findings: string[]; newer?: { version: number; bundle: string } }>(
+      `/api/v1/workshops/${encodeURIComponent(record.workshop)}/reviews`,
+      { entry: signAs(operator, { ...review, time: deps.now().toISOString() }) },
+    ),
   );
   deps.print(
     answer.findings.length > 0
