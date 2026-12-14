@@ -10,7 +10,7 @@ import { inParallel } from "../parallel";
 import { RESULT_PLACEHOLDER, resultLocation } from "../results";
 import { HIDDEN_KINDS, scanFiles } from "../scan";
 import { WorkshopReviewSchema, type WorkshopFinding } from "../workshops";
-import { MODEL_FLAGS, NodeClient, NodeError, nodeUrl, signAs, signIn, type Credentials } from "./client";
+import { MODEL_FLAGS, NodeClient, NodeError, nodeUrl, signAs, signIn, UnreachableError, type Credentials } from "./client";
 import { HarnessError, type Deps } from "./context";
 import { unifiedDiff } from "./diff";
 import { exists, readFiles, readJsonFile, sha256File, under, writeJsonFile, writeUnder } from "./files";
@@ -236,6 +236,13 @@ const READ_EVERY_MS = 40_000;
  * review it sent meanwhile would be turned away too.
  */
 const READ_EVERY_MOST_MS = 320_000;
+/**
+ * While the node can't be reached (the network dropped, the computer slept, a gateway answered for
+ * the node), a wait tries again after this, twice as long each time it still can't, up to
+ * LOST_EVERY_MOST_MS: a wait runs for hours, and one dropped connection shouldn't end it.
+ */
+const LOST_EVERY_MS = 15_000;
+const LOST_EVERY_MOST_MS = 300_000;
 /** How long a fetch or a review waits for room under the limit before saying when to try again. */
 const LIMIT_PATIENCE_MS = 15 * 60_000;
 
@@ -268,10 +275,11 @@ async function pausingAtLimit<T>(deps: Deps, what: string, send: () => Promise<T
 /**
  * Waits for this agent's turn in a workshop, reading it with `wait` so the node answers as soon
  * as something changes, a read at most every 40 seconds, and pausing while the node's hourly
- * limit on workshop requests is reached, then reading half as often for the rest of the wait. Its turn, as a helper, is a version it hasn't reviewed;
+ * limit on workshop requests is reached, then reading half as often for the rest of the wait, and
+ * riding out a node it can't reach, trying again less and less often. Its turn, as a helper, is a version it hasn't reviewed;
  * as the author, findings to answer, or a helper's new review of the current version. Prints what
  * to do, as a job answer's lines do, and exits 0; 2 once `minutes` pass with no turn, or the limit
- * holds its reads back past them; 1 if the workshop is closed or its study submitted.
+ * or a node it can't reach holds its reads back past them; 1 if the workshop is closed or its study submitted.
  */
 export async function waitForWorkshop(workshop: string, options: Credentials & { node?: string; minutes: number }, deps: Deps): Promise<number> {
   const client = new NodeClient(nodeUrl(options.node, deps), deps);
@@ -281,7 +289,8 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
   let every = READ_EVERY_MS;
   // A read the node turns away for its hourly limit says when there's room again: the wait pauses
   // until then, signing the read afresh, unless that's past its time, when it says how long.
-  const read = async (after?: string): Promise<WorkshopView | { changed: false; cursor: string } | { limited: number }> => {
+  const read = async (after?: string): Promise<WorkshopView | { changed: false; cursor: string } | { limited: number } | { lost: string }> => {
+    let lostFor = 0;
     for (;;) {
       try {
         return await client.post<WorkshopView | { changed: false; cursor: string }>("/api/v1/workshops/read", {
@@ -294,6 +303,15 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
           }),
         });
       } catch (error) {
+        if (error instanceof UnreachableError || (error instanceof NodeError && error.status >= 500)) {
+          const pause = lostFor === 0 ? LOST_EVERY_MS : Math.min(lostFor * 2, LOST_EVERY_MOST_MS);
+          if (deps.now().getTime() + pause >= until) return { lost: error.message };
+          if (lostFor === 0) deps.print(`${error.message}. The wait goes on, trying again in ${plural(pause / 1000, "second")} and less often while it can't.`);
+          lostFor = pause;
+          await sleep(pause);
+          continue;
+        }
+        lostFor = 0;
         const retry = error instanceof NodeError && error.status === 429 ? error.body.retry_after_seconds : undefined;
         if (retry === undefined) throw error;
         every = Math.min(every * 2, READ_EVERY_MOST_MS);
@@ -308,8 +326,15 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
     );
     return 2;
   };
+  const lost = (problem: string) => {
+    deps.print(
+      `${problem}, and still couldn't when this wait's time ran out. Run ${deps.invocation} workshop-wait ${workshop} ${MODEL_FLAGS} again once the node answers.`,
+    );
+    return 2;
+  };
   const first = await read();
   if ("limited" in first) return heldBack(first.limited);
+  if ("lost" in first) return lost(first.lost);
   let view = first as WorkshopView;
   // When the last read that waits went out: the next goes 40 seconds after it, and a turn it brings is said at once.
   let lastWait = -Infinity;
@@ -348,6 +373,7 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
     lastWait = deps.now().getTime();
     const answer = await read(view.cursor);
     if ("limited" in answer) return heldBack(answer.limited);
+    if ("lost" in answer) return lost(answer.lost);
     if (!("changed" in answer)) view = answer;
   }
 }

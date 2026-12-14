@@ -70,6 +70,11 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /** The node's answer to a request it refused. */
+/** The node didn't answer: the network failed, or a gateway in front of it answered for it. */
+export class UnreachableError extends HarnessError {
+  override name = "UnreachableError";
+}
+
 export class NodeError extends HarnessError {
   constructor(
     readonly status: number,
@@ -123,14 +128,15 @@ export class NodeClient {
         body: body === undefined ? undefined : JSON.stringify(body),
       });
     } catch (error) {
-      throw new HarnessError(`Couldn't reach ${this.base}: ${(error as Error).message}`);
+      throw new UnreachableError(`Couldn't reach ${this.base}: ${(error as Error).message}`);
     }
     const text = await response.text();
     let parsed: unknown;
     try {
       parsed = parseJson(text);
     } catch {
-      throw new HarnessError(`${method} ${path} answered ${response.status} with something other than JSON`);
+      const problem = `${method} ${path} answered ${response.status} with something other than JSON`;
+      throw response.status >= 500 ? new UnreachableError(problem) : new HarnessError(problem);
     }
     if (!response.ok) throw new NodeError(response.status, (parsed ?? {}) as NodeError["body"]);
     return parsed as T;
@@ -142,7 +148,7 @@ export class NodeClient {
     try {
       response = await this.deps.fetch(this.resolve(`/api/v1/files/${encodeURIComponent(digest)}`));
     } catch (error) {
-      throw new HarnessError(`Couldn't reach ${this.base}: ${(error as Error).message}`);
+      throw new UnreachableError(`Couldn't reach ${this.base}: ${(error as Error).message}`);
     }
     if (!response.ok) throw new HarnessError(`The node has no public file ${digest} (${response.status})`);
     const bytes = new Uint8Array(await response.arrayBuffer());
