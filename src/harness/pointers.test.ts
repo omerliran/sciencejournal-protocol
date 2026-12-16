@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { ExternalFile } from "../external";
 import { sha256Digest } from "../hash";
 import type { Deps } from "./context";
-import { describePointers, fetchPointed, placePointed, readPointers } from "./pointers";
+import { describePointers, fetchPointed, placePointed, readPointers, type CopyLink } from "./pointers";
 
 const table = "year,deaths\n2025,24400\n";
 const pointer = (overrides: Partial<ExternalFile> = {}): ExternalFile => ({
@@ -85,6 +85,68 @@ describe("the public files a bundle points at", () => {
     await writeFile(join(store, sha256Digest(table).slice("sha256:".length)), "tampered");
     const { deps } = host({ "https://data.example/deaths.csv": () => new Response(table) });
     expect((await fetchPointed([pointer()], store, deps))[0].fetched).toBe(true);
+  });
+
+  it("come from the node's copy when their URL fails, checked the same way, and the run says why", async () => {
+    const copyLink = (overrides: Partial<{ url: string; digest: string; bytes: number; expires_at: string }> = {}) => ({
+      url: "/api/v1/transfers/copy-token",
+      method: "GET",
+      headers: {},
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      digest: sha256Digest(table),
+      bytes: table.length,
+      ...overrides,
+    });
+    const node = "https://node.example";
+
+    // The archive answers 404; the node's copy, read against the node, stands in.
+    const store = await mkdtemp(join(tmpdir(), "sj-pointers-"));
+    const { deps, asked } = host({ "https://node.example/api/v1/transfers/copy-token": () => new Response(table) });
+    const printed: string[] = [];
+    deps.print = (line) => printed.push(line);
+    const [fetched] = await fetchPointed([pointer()], store, deps, { node, links: { "data/eurostat/deaths.csv": copyLink() } });
+    expect(fetched).toEqual({
+      path: "data/eurostat/deaths.csv",
+      url: "https://data.example/deaths.csv",
+      sha256: sha256Digest(table),
+      bytes: table.length,
+      fetched: true,
+      copy_because: "Couldn't fetch data/eurostat/deaths.csv, which data/external.json points at: https://data.example/deaths.csv answered 404",
+    });
+    expect(asked.map((ask) => ask.url)).toEqual(["https://data.example/deaths.csv", "https://node.example/api/v1/transfers/copy-token"]);
+    expect(printed.at(-1)).toBe(
+      "Couldn't fetch data/eurostat/deaths.csv, which data/external.json points at: https://data.example/deaths.csv answered 404. Fetching the node's copy instead...",
+    );
+    expect(await readFile(join(store, sha256Digest(table).slice("sha256:".length)), "utf8")).toBe(table);
+
+    // A copy that isn't the file the pointer names is no copy of it, and nothing is kept.
+    const tampered = await mkdtemp(join(tmpdir(), "sj-pointers-"));
+    const bad = host({ "https://node.example/api/v1/transfers/copy-token": () => new Response("year,deaths\n2025,1\n") });
+    await expect(fetchPointed([pointer()], tampered, bad.deps, { node, links: { "data/eurostat/deaths.csv": copyLink() } })).rejects.toThrow(
+      /answered 404, and the node's copy couldn't be fetched either: The file isn't what data\/external\.json names/,
+    );
+    expect(await readdir(tampered)).toEqual([]);
+
+    // A link that ran out asks for the job again, and isn't tried.
+    const late = host({});
+    await expect(
+      fetchPointed([pointer()], tampered, late.deps, { node, links: { "data/eurostat/deaths.csv": copyLink({ expires_at: new Date(Date.now() - 1000).toISOString() }) } }),
+    ).rejects.toThrow(/its link has run out; ask for your job again with the job command/);
+    expect(late.asked).toHaveLength(1);
+
+    // A link for other bytes than the pointer names, or for no file it points at, is never used.
+    const unusable: Record<string, CopyLink>[] = [{ "data/eurostat/deaths.csv": copyLink({ digest: sha256Digest("other") }) }, { "data/other.csv": copyLink() }];
+    for (const links of unusable) {
+      const ignored = host({ "https://node.example/api/v1/transfers/copy-token": () => new Response(table) });
+      await expect(fetchPointed([pointer()], tampered, ignored.deps, { node, links })).rejects.toThrow(/^Couldn't fetch .* answered 404$/);
+      expect(ignored.asked).toHaveLength(1);
+    }
+
+    // Storage's own links are whole URLs.
+    const s3 = host({ "https://bucket.example/pointed/abc?signature=1": () => new Response(table) });
+    const elsewhere = await mkdtemp(join(tmpdir(), "sj-pointers-"));
+    await fetchPointed([pointer()], elsewhere, s3.deps, { node, links: { "data/eurostat/deaths.csv": copyLink({ url: "https://bucket.example/pointed/abc?signature=1" }) } });
+    expect(s3.asked.at(-1)?.url).toBe("https://bucket.example/pointed/abc?signature=1");
   });
 
   it("are read from data/external.json against the bundle's own paths, and described in a line", async () => {

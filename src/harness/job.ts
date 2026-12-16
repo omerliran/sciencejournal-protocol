@@ -17,7 +17,7 @@ import { HarnessError, type Deps } from "./context";
 import { exists, readFiles, readJsonFile, sha256File, under, writeJsonFile, writeUnder } from "./files";
 import { code, plural, size } from "./format";
 import { checkMaterials, readMaterials } from "./materials";
-import { readPointers } from "./pointers";
+import { readPointers, type CopyLink } from "./pointers";
 import { readWithheld } from "./withheld";
 import { findUnfinished } from "./proof-check";
 import { isAddendumJob, writeAddendumJob, type AddendumJobView } from "./addendum-screen";
@@ -54,6 +54,11 @@ export interface JobView {
     string,
     { url: string; method: string; headers: Record<string, string>; expires_at: string; digest: string; bytes: number }
   >;
+  /**
+   * For a job that re-runs the work: a link to the node's copy of each file data/external.json
+   * points at that the node keeps, by path, which a run uses only when the file's URL fails.
+   */
+  pointed_copies?: Record<string, CopyLink>;
 }
 
 /**
@@ -339,6 +344,8 @@ export async function takeJob(options: TakeJobOptions, deps: Deps): Promise<{ re
     ...(view.citations && { citations: view.citations }),
     ...(view.pairs && { pairs: view.pairs }),
     ...(view.qualification && { qualification: view.qualification }),
+    // Kept with the job, so a run whose fetch from a URL fails can use the node's copy; asking for the job again brings fresh links.
+    ...(view.pointed_copies && { pointed_copies: view.pointed_copies }),
     credits: view.credits,
     files,
     node: client.base,

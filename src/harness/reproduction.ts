@@ -15,7 +15,7 @@ import { plural, seconds } from "./format";
 import { cloneTree, exists, listOutputs, LogTail, readFiles, readJsonFile, readOutput, removeTree, under, writeJsonFile } from "./files";
 import { COMPILE_DIR } from "./judge";
 import { answeredWith, loadJob, parseClaims, runsInSandbox, type ScanRecord } from "./job";
-import { describePointers, fetchPointed, placePointed, readPointers } from "./pointers";
+import { describePointers, fetchPointed, placePointed, readPointers, type Copies } from "./pointers";
 import { leanToolchain, leanToolchainOfVersion, rocqVersionOf, runJudge, type JudgeAnswer, type JudgeImage, type JudgeRun } from "./judge";
 import {
   assumptions,
@@ -69,6 +69,8 @@ export interface Subject {
   evidenceDir: string;
   /** Where the public files the bundle points at are kept between runs, named by digest. */
   externalDir: string;
+  /** The node's copies of the files the bundle points at, which a run uses only when a file's URL fails; a job carries them. */
+  copies?: Copies;
   verificationInputs: Digest;
   files: Record<string, { digest: string; bytes: number }>;
   declaredMinutes: number;
@@ -118,6 +120,7 @@ export async function jobSubject(jobDir: string): Promise<Subject> {
     // A challenge review's report is the reviewer's own, so what the harness re-ran goes beside it.
     evidenceDir: kind === "challenge_rerun" ? join(jobDir, "evidence", "rerun") : join(jobDir, "evidence"),
     externalDir: join(jobDir, "external"),
+    ...(record.pointed_copies && { copies: { node: record.node, links: record.pointed_copies } }),
     verificationInputs: record.verification_inputs,
     files: record.files,
     declaredMinutes: record.compute.minutes,
@@ -223,7 +226,7 @@ export async function runSubject(
     if (pointers.length > 0) {
       deps.print(`The bundle points at ${describePointers(pointers)}.`);
       try {
-        run.external = await fetchPointed(pointers, subject.externalDir, deps);
+        run.external = await fetchPointed(pointers, subject.externalDir, deps, subject.copies);
       } catch (error) {
         if (!(error instanceof HarnessError)) throw error;
         run.failure = error.message;

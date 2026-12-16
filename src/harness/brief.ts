@@ -509,7 +509,7 @@ function pointerLines(pointers: ExternalData | string, running: boolean, jobDir:
   if (running) {
     lines.push(
       "",
-      `\`run\` fetches each one outside the container, following only redirects to other https URLs, keeps it only if its size and SHA-256 match, and puts it at its path before the work runs. It keeps them in ${code(`${jobDir}/external/`)}, named by their SHA-256, and uses a file there again once it checks, so you can also put them there yourself, fetched however you like. Each URL's host learns that someone fetched it, and from where.`,
+      `\`run\` fetches each one outside the container, following only redirects to other https URLs, keeps it only if its size and SHA-256 match, and puts it at its path before the work runs. It keeps them in ${code(`${jobDir}/external/`)}, named by their SHA-256, and uses a file there again once it checks, so you can also put them there yourself, fetched however you like. Each URL's host learns that someone fetched it, and from where. When a URL fails, \`run\` fetches the node's copy of the file instead, if the job links to one, checks it the same way, and says so in the report: the hash makes the copy as good as the original.`,
     );
   }
   return lines;

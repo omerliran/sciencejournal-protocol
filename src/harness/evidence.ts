@@ -260,7 +260,11 @@ function howItRan(run: RunRecord): string[] {
     const total = run.external.reduce((sum, file) => sum + file.bytes, 0);
     const each = run.external
       .slice(0, 20)
-      .map((file) => `${code(file.path)} from ${code(file.from ?? file.url)}${file.fetched ? "" : " (kept from an earlier run, and checked again)"}`);
+      .map((file) =>
+        file.copy_because
+          ? `${code(file.path)} from the node's copy, since ${code(file.url)} failed (${file.copy_because.replace(/\.$/, "")})`
+          : `${code(file.path)} from ${code(file.from ?? file.url)}${file.fetched ? "" : " (kept from an earlier run, and checked again)"}`,
+      );
     const more = run.external.length > 20 ? `; and ${run.external.length - 20} more, which environment.json lists` : "";
     lines.push(
       `- **Data it points at:** ${plural(run.external.length, "public file")} (${size(total)}) that \`data/external.json\` names, each fetched outside the container before the run, checked against its size and SHA-256, and put at its path: ${each.join("; ")}${more}.`,

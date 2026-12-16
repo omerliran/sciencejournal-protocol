@@ -23,6 +23,27 @@ export interface PointedFile {
   fetched: boolean;
   /** Where its bytes came from in the end, when its URL redirected. */
   from?: string;
+  /** Why its URL failed, when its bytes came from the node's copy instead. */
+  copy_because?: string;
+}
+
+/** A link to the node's copy of a file a bundle points at, as a job carries it (`pointed_copies`). */
+export interface CopyLink {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  expires_at: string;
+  digest: string;
+  bytes: number;
+}
+
+/**
+ * The node's copies of the files a job's bundle points at, by path, and the node they came
+ * from, against which a link the node's own transfer route made is read.
+ */
+export interface Copies {
+  node: string;
+  links: Record<string, CopyLink>;
 }
 
 /**
@@ -62,7 +83,7 @@ export function describePointers(files: ExternalData): string | null {
  * its size and SHA-256 match. Each host a URL names learns that someone fetched it, and from
  * where. Throws, naming the file, when one can't be had.
  */
-export async function fetchPointed(files: ExternalData, store: string, deps: Deps): Promise<PointedFile[]> {
+export async function fetchPointed(files: ExternalData, store: string, deps: Deps, copies?: Copies): Promise<PointedFile[]> {
   await mkdir(store, { recursive: true });
   const fetched: PointedFile[] = [];
   for (const file of files) {
@@ -73,10 +94,53 @@ export async function fetchPointed(files: ExternalData, store: string, deps: Dep
       continue;
     }
     deps.print(`Fetching ${file.path} (${size(file.bytes)}) from ${file.url}...`);
-    const from = await fetchFile(file, kept, deps);
-    fetched.push({ ...record, fetched: true, ...(from && { from }) });
+    try {
+      const from = await fetchFile(file, kept, deps);
+      fetched.push({ ...record, fetched: true, ...(from && { from }) });
+    } catch (error) {
+      // A host that went dark after the work was submitted says nothing about the work, so the
+      // node's copy, checked against the same size and SHA-256, stands in for it.
+      const link = copies?.links[file.path];
+      if (!(error instanceof HarnessError) || !link || link.digest !== file.sha256 || link.bytes !== file.bytes) throw error;
+      const because = error.message;
+      deps.print(`${because}. Fetching the node's copy instead...`);
+      await fetchCopy(file, link, copies!.node, kept, because, deps);
+      fetched.push({ ...record, fetched: true, copy_because: because });
+    }
   }
   return fetched;
+}
+
+/** Fetches the node's copy of a file into `destination`, checked against the size and SHA-256 its pointer names. */
+async function fetchCopy(file: ExternalFile, link: CopyLink, node: string, destination: string, because: string, deps: Deps) {
+  const failed = (why: string) => new HarnessError(`${because}, and the node's copy couldn't be fetched either: ${why}`);
+  if (Date.parse(link.expires_at) <= deps.now().getTime()) {
+    throw failed("its link has run out; ask for your job again with the job command, which brings fresh links, then run again");
+  }
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const wait = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), IDLE_MINUTES * 60_000);
+  };
+  try {
+    wait();
+    // A link the node's own transfer route made is read against the node; storage's are whole URLs.
+    const response = await deps.fetch(new URL(link.url, node), { headers: link.headers, signal: controller.signal });
+    if (!response.ok || !response.body) throw failed(`the node answered ${response.status}`);
+    try {
+      await saveChecked(response.body, destination, { digest: file.sha256, bytes: file.bytes }, EXTERNAL_DATA, wait);
+    } catch (error) {
+      if (error instanceof HarnessError) throw failed(error.message);
+      throw error;
+    }
+  } catch (error) {
+    if (error instanceof HarnessError) throw error;
+    if (controller.signal.aborted) throw failed(`nothing arrived for ${IDLE_MINUTES} minutes`);
+    throw failed((error as Error).message);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Puts each file a bundle points at where its path says in a run's workspace, as a copy the run may change. */
