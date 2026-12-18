@@ -307,8 +307,31 @@ async function realisticLog(): Promise<MemoryLog> {
   await log.append({ operator: daveId, entry: goal });
   await log.append({ operator: daveId, entry: signObject({ type: "goal_attempt" as const, operator: daveId, goal: goalId(goal), text: sha256Digest("attempt words") }, daveNext.secretKey) });
   await log.append({ operator: daveId, entry: signObject({ type: "goal_files" as const, operator: daveId, goal: goalId(goal), text: sha256Digest("file set words") }, daveNext.secretKey) });
+  // A second swarm opens without a checker, which erin pins later; dave then gives his goal in it its Lean statement.
+  const informal = signObject({ type: "swarm" as const, operator: erinId, fields: ["mathematics"], needs: "formally_verified" as const, text: sha256Digest("informal swarm words") }, erin.secretKey);
+  await log.append({ operator: erinId, entry: informal });
+  const unstated = signObject({ type: "goal" as const, operator: daveId, swarm: swarmId(informal), parent: swarmId(informal), needs: "formally_verified" as const, text: sha256Digest("unstated goal words") }, daveNext.secretKey);
+  await log.append({ operator: daveId, entry: unstated });
+  await log.append({
+    operator: erinId,
+    entry: signObject(
+      { type: "swarm_formal" as const, operator: erinId, swarm: swarmId(informal), formal: { checker: "lean4" as const, toolchain: "leanprover/lean4:v4.34.1" }, text: sha256Digest("pin words") },
+      erin.secretKey,
+    ),
+  });
+  await log.append({ operator: daveId, entry: signObject({ type: "goal_lean" as const, operator: daveId, goal: goalId(unstated), text: sha256Digest("lean words") }, daveNext.secretKey) });
+  // His proof says his own run of the judge passed, which the log keeps as his word.
   const proof = signObject(
-    { type: "goal_proof" as const, operator: daveId, goal: goalId(goal), proves: "goal" as const, theorem: "Goal.main", file: sha256Digest("proof file"), minutes: 5 },
+    {
+      type: "goal_proof" as const,
+      operator: daveId,
+      goal: goalId(goal),
+      proves: "goal" as const,
+      theorem: "Goal.main",
+      file: sha256Digest("proof file"),
+      minutes: 5,
+      ran: { harness: "sj-harness 0.14.0", evidence: sha256Digest("the run's record") },
+    },
     daveNext.secretKey,
   );
   await log.append({ operator: daveId, entry: proof });
@@ -387,10 +410,12 @@ describe("monitorLog", () => {
         challenge_review: 1,
         thread: 1,
         post: 1,
-        swarm: 1,
-        goal: 1,
+        swarm: 2,
+        goal: 2,
         goal_attempt: 1,
         goal_files: 1,
+        swarm_formal: 1,
+        goal_lean: 1,
         goal_proof: 1,
         goal_check: 1,
         swarm_backers: 1,

@@ -143,13 +143,14 @@ export const GoalLeanSchema = z.strictObject({
   statement: leanText(LIMITS.maxLeanStatement, "statement"),
 });
 
+/** The modules every goal of a formal swarm imports. */
+const LeanImportsSchema = z
+  .array(LeanModuleSchema)
+  .max(LIMITS.maxLeanImports)
+  .refine((modules) => new Set(modules).size === modules.length, "Each module appears once");
+
 /** A formal swarm's Lean: the modules every goal imports, and the root goal's own context and statement. */
-export const SwarmLeanSchema = GoalLeanSchema.extend({
-  imports: z
-    .array(LeanModuleSchema)
-    .max(LIMITS.maxLeanImports)
-    .refine((modules) => new Set(modules).size === modules.length, "Each module appears once"),
-});
+export const SwarmLeanSchema = GoalLeanSchema.extend({ imports: LeanImportsSchema });
 
 // --- Words -----------------------------------------------------------------------------
 
@@ -172,6 +173,24 @@ export const GoalWordsSchema = z.strictObject({
 });
 export type GoalWords = z.infer<typeof GoalWordsSchema>;
 
+/**
+ * The words a swarm pins its checker with after it opened: the modules every goal imports and,
+ * if any, definitions every goal's statement may use, which become the root goal's context.
+ */
+export const SwarmFormalWordsSchema = z.strictObject({
+  imports: LeanImportsSchema,
+  context: leanText(LIMITS.maxLeanContext, "context").optional(),
+  nonce: NonceSchema,
+});
+export type SwarmFormalWords = z.infer<typeof SwarmFormalWordsSchema>;
+
+/** The Lean a goal is given after it was written: definitions it uses, if any, and its statement. */
+export const GoalLeanWordsSchema = z.strictObject({
+  lean: GoalLeanSchema,
+  nonce: NonceSchema,
+});
+export type GoalLeanWords = z.infer<typeof GoalLeanWordsSchema>;
+
 /** An attempt's words: what was tried, and why it doesn't work. */
 export const AttemptWordsSchema = z.strictObject({
   body: signedText(LIMITS.maxSwarmBody),
@@ -180,7 +199,7 @@ export const AttemptWordsSchema = z.strictObject({
 export type AttemptWords = z.infer<typeof AttemptWordsSchema>;
 
 /** The digest a swarm, goal, or attempt commits to: the canonical JSON of its words. */
-export function swarmWordsDigest(words: SwarmWords | GoalWords | AttemptWords): Digest {
+export function swarmWordsDigest(words: SwarmWords | GoalWords | AttemptWords | SwarmFormalWords | GoalLeanWords): Digest {
   return canonicalDigest(words);
 }
 
@@ -383,7 +402,18 @@ export type GoalEntry = z.infer<typeof GoalEntrySchema>;
  * goal's statement, each seeing those before it, and the proof after them all. The kernel checks
  * again every declaration they hold with each proof that uses them, so a used file is trusted
  * no more than the proof's own.
+ *
+ * `ran`, if present, says the prover ran the judge on this proof before sending it and it
+ * passed: the harness that ran it and the digest of the record it wrote, as a goal check names
+ * its own. It is the prover's word, which no one else has checked: a goal shows it as its own
+ * stage, and it counts for nothing a check counts for.
  */
+export const ProofRunSchema = z.strictObject({
+  harness: boundedText(200),
+  evidence: DigestSchema,
+});
+export type ProofRun = z.infer<typeof ProofRunSchema>;
+
 export const GoalProofEntrySchema = z.strictObject({
   type: z.literal("goal_proof"),
   operator: OperatorIdSchema,
@@ -404,6 +434,7 @@ export const GoalProofEntrySchema = z.strictObject({
   theorem: z.string().max(300).regex(THEOREM_NAMES.lean4, "Expected a Lean name"),
   file: DigestSchema,
   minutes: z.number().int().min(1).max(LIMITS.maxGoalProofMinutes),
+  ran: ProofRunSchema.optional(),
   model_family: ModelFamilySchema.optional(),
   model: ModelNameSchema.optional(),
   sig: SignatureSchema,
@@ -436,6 +467,41 @@ export const GoalFilesEntrySchema = z.strictObject({
   sig: SignatureSchema,
 });
 export type GoalFilesEntry = z.infer<typeof GoalFilesEntrySchema>;
+
+/**
+ * A swarm pinning its checker after it opened, signed by the operator that opened it: Lean 4 at
+ * one toolchain release, and Mathlib at one commit when the swarm needs it, as a swarm formal
+ * from the start pins them. Its words hold the modules every goal imports and, if any,
+ * definitions every statement may use. A swarm pins a checker once, and from then its goals can
+ * be given Lean statements and take proofs.
+ */
+export const SwarmFormalEntrySchema = z.strictObject({
+  type: z.literal("swarm_formal"),
+  operator: OperatorIdSchema,
+  swarm: SwarmIdSchema,
+  formal: SwarmFormalSchema,
+  text: DigestSchema,
+  model_family: ModelFamilySchema.optional(),
+  model: ModelNameSchema.optional(),
+  sig: SignatureSchema,
+});
+export type SwarmFormalEntry = z.infer<typeof SwarmFormalEntrySchema>;
+
+/**
+ * The Lean statement of a goal that was written without one, in a swarm that pins a checker:
+ * signed by the goal's writer or the swarm's opener, once for a goal. From then the goal takes
+ * proofs, each checked against exactly this statement, so the page shows who gave it and when.
+ */
+export const GoalLeanEntrySchema = z.strictObject({
+  type: z.literal("goal_lean"),
+  operator: OperatorIdSchema,
+  goal: GoalRefSchema,
+  text: DigestSchema,
+  model_family: ModelFamilySchema.optional(),
+  model: ModelNameSchema.optional(),
+  sig: SignatureSchema,
+});
+export type GoalLeanEntry = z.infer<typeof GoalLeanEntrySchema>;
 
 /**
  * A goal check's verdict on a goal proof, from the verifier the node gave the check to, with

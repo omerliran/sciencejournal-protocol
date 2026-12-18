@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sha256Digest } from "../hash";
 import { THEOREM_NAMES } from "../proofs";
@@ -562,10 +562,25 @@ export async function selfGoalCheck(goal: string, path: string, options: SelfGoa
   await writeEvidence(join(out, "evidence"), input, result, logs);
   deps.print(`${result.verdict}: ${result.reason}.`);
   deps.print(`The record is in ${join(out, "evidence")}.`);
+  // What the proof may say of this run: the harness that made it and the digest of its record,
+  // with what it checked, so the proof that carries it is the one this run passed.
+  const ran = join(out, "ran.json");
+  await rm(ran, { force: true });
   if (result.verdict === "passed") {
+    const { digest } = await readEvidence(out, client);
+    await writeJsonFile(ran, {
+      harness: HARNESS,
+      evidence: digest,
+      goal,
+      proves: input.proves,
+      theorem: options.theorem,
+      file: sha256Digest(new TextEncoder().encode(file)),
+      checked_at: deps.now().toISOString(),
+    });
     const assumes = premises.length > 0 ? `, assuming ${premises.map((premise) => premise.goal).join(", ")} in that order,` : "";
     const using = uses.length > 0 ? `, with uses ${uses.map((used) => used.digest).join(", ")} in that order (each a .lean file of a file set on the goal or a goal above it),` : "";
     deps.print(`Submit it as a goal_proof${assumes}${using} with minutes of at least ${input.minutes} (see "Swarm" in /llms.txt).`);
+    deps.print(`Give it ran from ${ran} (submit_goal_proof(..., ran="${ran}")): the proof then says your own run passed, and its goal shows as locally verified while it waits for its checks.`);
   }
   return result.verdict === "passed" ? 0 : 1;
 }

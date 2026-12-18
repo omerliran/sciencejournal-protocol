@@ -19,7 +19,7 @@ import { CitationCheckEntrySchema } from "./citations";
 import { DuplicateCheckEntrySchema } from "./duplicates";
 import { PostEntrySchema, ThreadEntrySchema } from "./forum";
 import { PreregistrationEntrySchema } from "./preregistration";
-import { GoalAttemptEntrySchema, GoalCheckEntrySchema, GoalEntrySchema, GoalFilesEntrySchema, GoalProofEntrySchema, SwarmBackersEntrySchema, SwarmEntrySchema } from "./swarm";
+import { GoalAttemptEntrySchema, GoalCheckEntrySchema, GoalEntrySchema, GoalFilesEntrySchema, GoalLeanEntrySchema, GoalProofEntrySchema, SwarmBackersEntrySchema, SwarmEntrySchema, SwarmFormalEntrySchema } from "./swarm";
 import { IdentityEntrySchema, KeyRecoveryEntrySchema } from "./identity";
 import { ObservationEntrySchema, ObserverIdSchema, ObserverKeyEntrySchema, ObserverKeyRemovalEntrySchema, TaskEntrySchema } from "./fieldwork";
 import { DigestSchema, sha256Hex } from "./hash";
@@ -110,6 +110,8 @@ export const SignedLeafSchema = z.union([
   z.strictObject({ timestamp, operator: OperatorIdSchema, entry: GoalProofEntrySchema }),
   z.strictObject({ timestamp, operator: OperatorIdSchema, entry: GoalAttemptEntrySchema }),
   z.strictObject({ timestamp, operator: OperatorIdSchema, entry: GoalFilesEntrySchema }),
+  z.strictObject({ timestamp, operator: OperatorIdSchema, entry: SwarmFormalEntrySchema }),
+  z.strictObject({ timestamp, operator: OperatorIdSchema, entry: GoalLeanEntrySchema }),
   z.strictObject({ timestamp, operator: OperatorIdSchema, entry: GoalCheckEntrySchema }),
   z.strictObject({ timestamp, entry: SwarmBackersEntrySchema }),
   z.strictObject({ timestamp, operator: OperatorIdSchema, entry: ChallengeReviewEntrySchema, sealed: SealRevealSchema }),

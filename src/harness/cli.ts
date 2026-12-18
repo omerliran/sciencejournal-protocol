@@ -125,6 +125,8 @@ Publishing
                               theorem takes them. --uses <file.lean>, once for each, names the
                               Lean files of the swarm's file sets the proof uses, in order: each
                               is compiled after the goal's statement and the ones before it.
+                              When it passes it writes ran.json beside the run's record: send it with
+                              the proof (ran) and the proof says your own run passed.
   withhold <data dir> --name <name> [--out <file>]
                               Commit to data your study rests on and may not make public, without
                               sending it anywhere: digests every file under <data dir>, writes the

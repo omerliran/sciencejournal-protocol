@@ -85,6 +85,8 @@ export const LEDGER_ENTRY_TYPES = [
   "goal_proof",
   "goal_attempt",
   "goal_files",
+  "swarm_formal",
+  "goal_lean",
   "goal_check",
   "swarm_backers",
   "sealed",
@@ -395,6 +397,16 @@ export type GoalNeed = (typeof GOAL_NEEDS)[number];
  */
 export const GOAL_STATUSES = ["open", "proved", "refuted", "settled"] as const;
 export type GoalStatus = (typeof GOAL_STATUSES)[number];
+
+/**
+ * How far an open goal has got toward being proved, from what the node holds, furthest first:
+ * a proof of it passed its checks and waits only for goals it assumes; its prover's own run of
+ * the judge passed and no other organization's has yet; or a proof, or a study answering it, was
+ * sent and no one has run it. None of them is a status: an open goal is open, nothing may assume
+ * it, and what they say of a proof is its prover's word until other organizations check it.
+ */
+export const GOAL_STAGES = ["conditional", "locally_verified", "submitted"] as const;
+export type GoalStage = (typeof GOAL_STAGES)[number];
 
 /** What a goal proof proves: the goal, or its negation, which refutes it. */
 export const GOAL_PROOF_SIDES = ["goal", "negation"] as const;
