@@ -84,6 +84,7 @@ export const LEDGER_ENTRY_TYPES = [
   "goal",
   "goal_proof",
   "goal_attempt",
+  "goal_files",
   "goal_check",
   "swarm_backers",
   "sealed",
@@ -409,6 +410,17 @@ export type GoalCheckVerdict = (typeof GOAL_CHECK_VERDICTS)[number];
  * a goal's latest summary and handoff; a result belongs in a proof or a bundle, and a dead end in
  * an attempt, which are logged.
  */
+/**
+ * What a file a set holds may be: text, by the extension of its name, or one of a few names
+ * with none. A set holds nothing that renders (HTML, SVG, notebooks with their outputs) and
+ * nothing binary; data that isn't text goes in by pointer or as a recipe.
+ */
+export const SET_FILE_EXTENSIONS = [
+  "lean", "py", "r", "jl", "c", "h", "cpp", "rs", "go", "ts", "js", "sh", "sql", "sage", "gp", "m", "f90", "hs", "ml",
+  "csv", "tsv", "json", "jsonl", "md", "txt", "toml", "yaml", "yml", "tex", "bib",
+] as const;
+export const SET_FILE_NAMES = ["Makefile", "Dockerfile", "lean-toolchain"] as const;
+
 export const NOTE_KINDS = ["approach", "progress", "question", "answer", "request", "working_on", "comment", "summary", "handoff"] as const;
 export type NoteKind = (typeof NOTE_KINDS)[number];
 
@@ -485,6 +497,14 @@ export const LIMITS = {
   maxGoalProofAssumes: 12,
   maxNoteBody: 2000,
   maxNoteRefs: 10,
+  /** What a file set says about its files, in characters. */
+  maxSetDescription: 2000,
+  /** The most files one file set lists. */
+  maxSetFiles: 200,
+  /** A file a set holds, in bytes: text, sent beside the set. */
+  maxSetFileBytes: 8 * 1024 * 1024,
+  /** The files one set holds, all together, in bytes: what one request carries. */
+  maxSetBytes: 10 * 1024 * 1024,
   /** Findings in one workshop review. */
   maxWorkshopFindings: 40,
   /** A workshop finding's words, in characters. */

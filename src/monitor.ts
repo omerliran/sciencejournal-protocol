@@ -596,6 +596,7 @@ export class LogAuditor {
       case "goal":
       case "goal_proof":
       case "goal_attempt":
+      case "goal_files":
         this.notes.add("swarm");
         this.names(index, "operator", entry.operator, operator);
         this.requireIdentity(index, entry.type, operator, index);

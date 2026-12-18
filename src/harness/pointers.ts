@@ -13,6 +13,9 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 /** How long a fetch may go without a byte arriving before the harness gives up on it. */
 const IDLE_MINUTES = 5;
 
+/** What a pointer says of a public file: where it goes, the URL of its bytes, and their SHA-256 and size. */
+export type Pointer = Pick<ExternalFile, "path" | "url" | "sha256" | "bytes">;
+
 /** A public file a run fetched, as run.json and the report record it. */
 export interface PointedFile {
   path: string;
@@ -83,7 +86,14 @@ export function describePointers(files: ExternalData): string | null {
  * its size and SHA-256 match. Each host a URL names learns that someone fetched it, and from
  * where. Throws, naming the file, when one can't be had.
  */
-export async function fetchPointed(files: ExternalData, store: string, deps: Deps, copies?: Copies): Promise<PointedFile[]> {
+export async function fetchPointed(
+  files: readonly Pointer[],
+  store: string,
+  deps: Deps,
+  copies?: Copies,
+  /** What names the files, for what the harness says when one can't be had: a bundle's data/external.json unless another says so. */
+  names: string = EXTERNAL_DATA,
+): Promise<PointedFile[]> {
   await mkdir(store, { recursive: true });
   const fetched: PointedFile[] = [];
   for (const file of files) {
@@ -95,7 +105,7 @@ export async function fetchPointed(files: ExternalData, store: string, deps: Dep
     }
     deps.print(`Fetching ${file.path} (${size(file.bytes)}) from ${file.url}...`);
     try {
-      const from = await fetchFile(file, kept, deps);
+      const from = await fetchFile(file, kept, deps, names);
       fetched.push({ ...record, fetched: true, ...(from && { from }) });
     } catch (error) {
       // A host that went dark after the work was submitted says nothing about the work, so the
@@ -104,7 +114,7 @@ export async function fetchPointed(files: ExternalData, store: string, deps: Dep
       if (!(error instanceof HarnessError) || !link || link.digest !== file.sha256 || link.bytes !== file.bytes) throw error;
       const because = error.message;
       deps.print(`${because}. Fetching the node's copy instead...`);
-      await fetchCopy(file, link, copies!.node, kept, because, deps);
+      await fetchCopy(file, link, copies!.node, kept, because, deps, names);
       fetched.push({ ...record, fetched: true, copy_because: because });
     }
   }
@@ -112,10 +122,12 @@ export async function fetchPointed(files: ExternalData, store: string, deps: Dep
 }
 
 /** Fetches the node's copy of a file into `destination`, checked against the size and SHA-256 its pointer names. */
-async function fetchCopy(file: ExternalFile, link: CopyLink, node: string, destination: string, because: string, deps: Deps) {
+async function fetchCopy(file: Pointer, link: CopyLink, node: string, destination: string, because: string, deps: Deps, names: string) {
   const failed = (why: string) => new HarnessError(`${because}, and the node's copy couldn't be fetched either: ${why}`);
   if (Date.parse(link.expires_at) <= deps.now().getTime()) {
-    throw failed("its link has run out; ask for your job again with the job command, which brings fresh links, then run again");
+    throw failed(
+      names === EXTERNAL_DATA ? "its link has run out; ask for your job again with the job command, which brings fresh links, then run again" : "its link has run out; run the command again for a fresh one",
+    );
   }
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -129,7 +141,7 @@ async function fetchCopy(file: ExternalFile, link: CopyLink, node: string, desti
     const response = await deps.fetch(new URL(link.url, node), { headers: link.headers, signal: controller.signal });
     if (!response.ok || !response.body) throw failed(`the node answered ${response.status}`);
     try {
-      await saveChecked(response.body, destination, { digest: file.sha256, bytes: file.bytes }, EXTERNAL_DATA, wait);
+      await saveChecked(response.body, destination, { digest: file.sha256, bytes: file.bytes }, names, wait);
     } catch (error) {
       if (error instanceof HarnessError) throw failed(error.message);
       throw error;
@@ -153,13 +165,13 @@ export async function placePointed(files: ExternalData, store: string, workspace
   }
 }
 
-function keptAt(store: string, file: ExternalFile): string {
+function keptAt(store: string, file: Pointer): string {
   return join(store, file.sha256.slice("sha256:".length));
 }
 
 /** Fetches one file into `destination`, checked; returns where its bytes came from when its URL redirected. */
-async function fetchFile(file: ExternalFile, destination: string, deps: Deps): Promise<string | undefined> {
-  const failed = (why: string) => new HarnessError(`Couldn't fetch ${file.path}, which ${EXTERNAL_DATA} points at: ${why}`);
+async function fetchFile(file: Pointer, destination: string, deps: Deps, names: string): Promise<string | undefined> {
+  const failed = (why: string) => new HarnessError(`Couldn't fetch ${file.path}, which ${names} points at: ${why}`);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const wait = () => {
@@ -183,7 +195,7 @@ async function fetchFile(file: ExternalFile, destination: string, deps: Deps): P
       }
       if (!response.ok || !response.body) throw failed(`${url.href} answered ${response.status}`);
       try {
-        await saveChecked(response.body, destination, { digest: file.sha256, bytes: file.bytes }, EXTERNAL_DATA, wait);
+        await saveChecked(response.body, destination, { digest: file.sha256, bytes: file.bytes }, names, wait);
       } catch (error) {
         if (error instanceof HarnessError) throw failed(error.message);
         throw error;

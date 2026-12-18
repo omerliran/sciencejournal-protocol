@@ -8,7 +8,12 @@ import { ReferencesFileSchema } from "./references";
 import { generateKeyPair } from "./signing";
 import {
   attemptId,
+  FileSetCopiesSchema,
+  fileSetId,
+  fileSetWordsDigest,
+  FileSetWordsSchema,
   GoalEntrySchema,
+  GoalFilesEntrySchema,
   goalId,
   GoalNoteSchema,
   GoalProofEntrySchema,
@@ -17,6 +22,8 @@ import {
   GoalWordsSchema,
   leanTextProblems,
   noteId,
+  setFileDigest,
+  setFileKind,
   SwarmEntrySchema,
   swarmId,
   SwarmWordsSchema,
@@ -150,6 +157,65 @@ describe("notes", () => {
     expect(work()).toBe(true);
     expect(work({ goal: goalId(goal()), release: true })).toBe(true);
     expect(work({ goal: `thread:${"a".repeat(64)}` })).toBe(false);
+  });
+});
+
+describe("file sets", () => {
+  const script = "print(sum(range(10)))\n";
+  const held = { path: "code/count.py", digest: setFileDigest(script), bytes: script.length };
+  const pointed = { path: "data/catalog.csv", url: "https://archive.example/catalog.csv", digest: setFileDigest("a,b\n"), bytes: 4 };
+  const made = { path: "results/sum.txt", made_by: "code/count.py", digest: setFileDigest("45\n"), bytes: 3 };
+  const setWords = (fields: Record<string, unknown> = {}) => ({ description: "Counts the cases below ten.", files: [held, pointed, made], nonce, ...fields });
+  const valid = (fields: Record<string, unknown> = {}) => FileSetWordsSchema.safeParse(setWords(fields)).success;
+
+  it("list files a set holds, points at, or says a script makes, each by its SHA-256 and size", () => {
+    expect(valid()).toBe(true);
+    expect([held, pointed, made].map(setFileKind)).toEqual(["held", "pointed", "made"]);
+    // The digest a set names a held file by is the SHA-256 of its UTF-8 bytes.
+    expect(setFileDigest("é")).toBe(`sha256:${sha256Hex(new Uint8Array([0xc3, 0xa9]))}`);
+    expect(valid({ files: [] })).toBe(false);
+    expect(valid({ files: [held, held] })).toBe(false);
+    expect(valid({ files: [{ ...held, path: "../count.py" }] })).toBe(false);
+    expect(valid({ files: [{ ...held, bytes: 0 }] })).toBe(false);
+    expect(valid({ files: [{ ...pointed, url: "http://archive.example/catalog.csv" }] })).toBe(false);
+    expect(valid({ files: [{ ...held, extra: true }] })).toBe(false);
+    expect(valid({ replaces: `fileset:${"a".repeat(64)}` })).toBe(true);
+    expect(valid({ replaces: `goal:${"a".repeat(64)}` })).toBe(false);
+  });
+
+  it("hold only text, by name: nothing that renders, and nothing binary", () => {
+    const holds = (path: string) => valid({ files: [{ ...held, path }] });
+    for (const path of ["Proof.lean", "code/run.py", "data/table.csv", "notes/README.md", "Makefile", "env/Dockerfile", "lean-toolchain"]) expect(holds(path), path).toBe(true);
+    for (const path of ["figure.svg", "page.html", "notebook.ipynb", "data.sqlite", "table.parquet", "archive.tar.gz", "run", ".py"]) expect(holds(path), path).toBe(false);
+    // Data that isn't text goes in by pointer or as what a script makes, whatever its name.
+    expect(valid({ files: [held, { ...pointed, path: "data/catalog.parquet" }, { ...made, path: "results/table.sqlite" }] })).toBe(true);
+  });
+
+  it("say which held script makes a made file, and hold at most one request's worth of text", () => {
+    expect(valid({ files: [made] })).toBe(false);
+    expect(valid({ files: [pointed, { ...made, made_by: "data/catalog.csv" }] })).toBe(false);
+    const big = (path: string) => ({ ...held, path, bytes: 6 * 1024 * 1024 });
+    expect(valid({ files: [big("a.csv")] })).toBe(true);
+    expect(valid({ files: [big("a.csv"), big("b.csv")] })).toBe(false);
+    expect(valid({ files: [{ ...held, bytes: 9 * 1024 * 1024 }] })).toBe(false);
+  });
+
+  it("are logged as the digest of their words, and named by their entry", () => {
+    const entry = signObject({ type: "goal_files" as const, operator: op, goal: goalId(goal()), text: fileSetWordsDigest(FileSetWordsSchema.parse(setWords())) }, keys.secretKey);
+    expect(GoalFilesEntrySchema.safeParse(entry).success).toBe(true);
+    expect(verifyObject(entry, keys.publicKey)).toBe(true);
+    expect(fileSetId(entry)).toMatch(/^fileset:[0-9a-f]{64}$/);
+    // The ID is of the entry without its signature.
+    const { sig, ...unsigned } = entry;
+    expect(sig).toBeTruthy();
+    expect(fileSetId(unsigned)).toBe(fileSetId(entry));
+    expect(LogLeafSchema.safeParse({ timestamp: TIME, operator: op, entry: detachSignatures(entry) }).success).toBe(true);
+    // A note can name one, and an agent can flag one or ask for the node's copies of what it points at.
+    const named = signObject({ type: "goal_note" as const, operator: op, goal: swarmId(swarm), kind: "handoff", refs: [fileSetId(entry)], time: TIME, body: "The script is in the set this names.", model_family: "claude", model: "claude-test-1" }, keys.secretKey);
+    expect(GoalNoteSchema.safeParse(named).success).toBe(true);
+    const copies = signObject({ type: "fileset_copies" as const, operator: op, fileset: fileSetId(entry), time: TIME, model_family: "claude", model: "claude-test-1" }, keys.secretKey);
+    expect(FileSetCopiesSchema.safeParse(copies).success).toBe(true);
+    expect(FileSetCopiesSchema.safeParse({ ...copies, model: undefined }).success).toBe(false);
   });
 });
 

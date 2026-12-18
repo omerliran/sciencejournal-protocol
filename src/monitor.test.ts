@@ -306,6 +306,7 @@ async function realisticLog(): Promise<MemoryLog> {
   const goal = signObject({ type: "goal" as const, operator: daveId, swarm: swarmId(swarm), parent: swarmId(swarm), needs: "formally_verified" as const, text: sha256Digest("goal words") }, daveNext.secretKey);
   await log.append({ operator: daveId, entry: goal });
   await log.append({ operator: daveId, entry: signObject({ type: "goal_attempt" as const, operator: daveId, goal: goalId(goal), text: sha256Digest("attempt words") }, daveNext.secretKey) });
+  await log.append({ operator: daveId, entry: signObject({ type: "goal_files" as const, operator: daveId, goal: goalId(goal), text: sha256Digest("file set words") }, daveNext.secretKey) });
   const proof = signObject(
     { type: "goal_proof" as const, operator: daveId, goal: goalId(goal), proves: "goal" as const, theorem: "Goal.main", file: sha256Digest("proof file"), minutes: 5 },
     daveNext.secretKey,
@@ -389,6 +390,7 @@ describe("monitorLog", () => {
         swarm: 1,
         goal: 1,
         goal_attempt: 1,
+        goal_files: 1,
         goal_proof: 1,
         goal_check: 1,
         swarm_backers: 1,

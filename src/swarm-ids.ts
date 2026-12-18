@@ -8,6 +8,7 @@ export type GoalId = `goal:${string}`;
 export type GoalProofId = `proof:${string}`;
 export type AttemptId = `attempt:${string}`;
 export type NoteId = `note:${string}`;
+export type FileSetId = `fileset:${string}`;
 
 const id = <T extends string>(prefix: string, noun: string) =>
   z
@@ -20,6 +21,7 @@ export const GoalIdSchema = id<GoalId>("goal", "a goal ID");
 export const GoalProofIdSchema = id<GoalProofId>("proof", "a goal proof ID");
 export const AttemptIdSchema = id<AttemptId>("attempt", "an attempt ID");
 export const NoteIdSchema = id<NoteId>("note", "a note ID");
+export const FileSetIdSchema = id<FileSetId>("fileset", "a file set ID");
 
 /** A goal of a swarm: one of its goals, or the swarm itself, which is its own root goal. */
 export const GoalRefSchema = z.union([SwarmIdSchema, GoalIdSchema]);

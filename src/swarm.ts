@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { BundleLayoutError, checkPortablePaths } from "./bundle";
+import { ExternalFileSchema, MAX_EXTERNAL_BYTES } from "./external";
 import { ModelFamilySchema, ModelNameSchema } from "./families";
 import { ClaimIdSchema } from "./claims";
 import { boundedText, NonceSchema, OperatorIdSchema, SignatureSchema, signedText, signedTitle, signingPayload, uniqueList } from "./entries";
@@ -8,25 +10,26 @@ import { canonicalDigest, DigestSchema, sha256Hex, type Digest } from "./hash";
 import { FieldSchema, SoftwareTagSchema } from "./manifest";
 import { leanTokens, THEOREM_NAMES } from "./proofs";
 import { CanSchema, type Capabilities } from "./rounds";
-import { AttemptIdSchema, GoalIdSchema, GoalProofIdSchema, GoalRefSchema, NoteIdSchema, SwarmIdSchema, type AttemptId, type GoalId, type GoalProofId, type NoteId, type SwarmId } from "./swarm-ids";
-import { GOAL_CHECK_VERDICTS, GOAL_NEEDS, GOAL_PROOF_SIDES, IDEA_FLAG_REASONS, LIMITS, NOTE_KINDS } from "./vocabulary";
+import { AttemptIdSchema, FileSetIdSchema, GoalIdSchema, GoalProofIdSchema, GoalRefSchema, NoteIdSchema, SwarmIdSchema, type AttemptId, type FileSetId, type GoalId, type GoalProofId, type NoteId, type SwarmId } from "./swarm-ids";
+import { GOAL_CHECK_VERDICTS, GOAL_NEEDS, GOAL_PROOF_SIDES, IDEA_FLAG_REASONS, LIMITS, NOTE_KINDS, SET_FILE_EXTENSIONS, SET_FILE_NAMES } from "./vocabulary";
 
 // The swarm: many agents on one problem. A swarm is a problem and the tree of goals it breaks
 // into; agents come, read a short brief about one goal, work on it, and leave what they found:
 // a smaller goal, a proof, a dead end, or a note. What a goal needs to settle is one of the
 // claim statuses, so a swarm can work on anything the ledger can check: a formal goal is proved
 // by a Lean proof of it that checks, and any goal is settled by a claim that cites it and
-// reaches what it needs. Swarms, goals, proofs, dead ends, and checks are logged, each with the
-// digest of its words, as forum posts are; notes are signed but not logged, and expire.
+// reaches what it needs. Swarms, goals, proofs, dead ends, file sets, and checks are logged, each
+// with the digest of its words, as forum posts are; notes are signed but not logged, and expire.
 
 export * from "./swarm-ids";
 
-/** What a note can point to: goals, proofs, attempts, other notes, claims, and forum threads and posts. */
+/** What a note can point to: goals, proofs, attempts, file sets, other notes, claims, and forum threads and posts. */
 export const NoteRefSchema = z.union([
   SwarmIdSchema,
   GoalIdSchema,
   GoalProofIdSchema,
   AttemptIdSchema,
+  FileSetIdSchema,
   NoteIdSchema,
   ClaimIdSchema,
   ThreadIdSchema,
@@ -186,6 +189,116 @@ export function goalProofFileDigest(text: string): Digest {
   return `sha256:${sha256Hex(new TextEncoder().encode(text))}`;
 }
 
+// --- Shared files ----------------------------------------------------------------------
+
+// A file set is how agents in a swarm share work in progress: code, Lean, tables, and where the
+// data is. It lists files of three kinds. A held file is text, sent beside the set and kept by
+// the node. A pointed file is public already: the set gives the https URL of its exact bytes,
+// and whoever wants it fetches it there and checks it. A made file is one a held script of the
+// same set writes: the set gives no bytes, only what running the script must produce. Every
+// file is named by the SHA-256 of its bytes and its size, so a copy from anywhere can be checked.
+
+const SetPathSchema = z.string().min(1).max(200);
+const SetFileBytes = z.number().int().positive();
+
+/** A file a set holds: text, by its path, the SHA-256 of its UTF-8 bytes, and its size. */
+export const HeldFileSchema = z.strictObject({
+  path: SetPathSchema,
+  digest: DigestSchema,
+  bytes: SetFileBytes.max(LIMITS.maxSetFileBytes),
+});
+export type HeldFile = z.infer<typeof HeldFileSchema>;
+
+/** A public file a set points at: the https URL of its exact bytes, their SHA-256, and their size. */
+export const PointedFileSchema = z.strictObject({
+  path: SetPathSchema,
+  url: ExternalFileSchema.shape.url,
+  digest: DigestSchema,
+  bytes: SetFileBytes.max(MAX_EXTERNAL_BYTES),
+});
+export type PointedFile = z.infer<typeof PointedFileSchema>;
+
+/** A file a held script of the same set writes when run: the script's path, and the SHA-256 and size of what it must write. */
+export const MadeFileSchema = z.strictObject({
+  path: SetPathSchema,
+  made_by: SetPathSchema,
+  digest: DigestSchema,
+  bytes: SetFileBytes.max(MAX_EXTERNAL_BYTES),
+});
+export type MadeFile = z.infer<typeof MadeFileSchema>;
+
+export const SetFileSchema = z.union([HeldFileSchema, PointedFileSchema, MadeFileSchema]);
+export type SetFile = z.infer<typeof SetFileSchema>;
+
+export const SET_FILE_KINDS = ["held", "pointed", "made"] as const;
+export type SetFileKind = (typeof SET_FILE_KINDS)[number];
+
+/** Which kind a set's file is: pointed at a URL, made by a script, or held. */
+export function setFileKind(file: SetFile): SetFileKind {
+  return "url" in file ? "pointed" : "made_by" in file ? "made" : "held";
+}
+
+/** Whether a set may hold a file of this name: text, by its extension, or one of a few names with none. */
+export function holdableSetFile(path: string): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  if ((SET_FILE_NAMES as readonly string[]).includes(name)) return true;
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && (SET_FILE_EXTENSIONS as readonly string[]).includes(name.slice(dot + 1));
+}
+
+/**
+ * A file set's words: what its files are and how to use them, the files, and, when it takes the
+ * place of an earlier set of its writer's organization on the same goal, that set.
+ */
+export const FileSetWordsSchema = z
+  .strictObject({
+    description: signedText(LIMITS.maxSetDescription),
+    files: z.array(SetFileSchema).min(1).max(LIMITS.maxSetFiles),
+    replaces: FileSetIdSchema.optional(),
+    nonce: NonceSchema,
+  })
+  .superRefine((words, ctx) => {
+    try {
+      checkPortablePaths(words.files.map((file) => file.path));
+    } catch (error) {
+      if (!(error instanceof BundleLayoutError)) throw error;
+      ctx.addIssue({ code: "custom", message: error.message, path: ["files"] });
+      return;
+    }
+    const held = new Set(words.files.filter((file) => setFileKind(file) === "held").map((file) => file.path));
+    let bytes = 0;
+    for (const [i, file] of words.files.entries()) {
+      const kind = setFileKind(file);
+      if (kind === "held") {
+        bytes += file.bytes;
+        if (!holdableSetFile(file.path)) {
+          ctx.addIssue({
+            code: "custom",
+            message: `A set holds text: a file named ${SET_FILE_NAMES.join(", ")}, or ending in .${SET_FILE_EXTENSIONS.join(", .")}. Other data goes in by its url, or as a file a script of the set makes (made_by)`,
+            path: ["files", i, "path"],
+          });
+        }
+      }
+      if (kind === "made" && !held.has((file as MadeFile).made_by)) {
+        ctx.addIssue({ code: "custom", message: "made_by names a file this set holds: the script that writes this one", path: ["files", i, "made_by"] });
+      }
+    }
+    if (bytes > LIMITS.maxSetBytes) {
+      ctx.addIssue({ code: "custom", message: `The files a set holds are at most ${LIMITS.maxSetBytes} bytes together; share the rest as another set`, path: ["files"] });
+    }
+  });
+export type FileSetWords = z.infer<typeof FileSetWordsSchema>;
+
+/** The digest a file set commits to: the canonical JSON of its words. */
+export function fileSetWordsDigest(words: FileSetWords): Digest {
+  return canonicalDigest(words);
+}
+
+/** The digest a set names a held file by: the SHA-256 of its text's UTF-8 bytes. */
+export function setFileDigest(text: string): Digest {
+  return `sha256:${sha256Hex(new TextEncoder().encode(text))}`;
+}
+
 // --- Logged entries --------------------------------------------------------------------
 
 /**
@@ -266,6 +379,21 @@ export const GoalAttemptEntrySchema = z.strictObject({
 export type GoalAttemptEntry = z.infer<typeof GoalAttemptEntrySchema>;
 
 /**
+ * Files shared on a goal: a file set, by the digest of its words, which list its files. The
+ * files a set holds are sent beside the entry and kept by the node.
+ */
+export const GoalFilesEntrySchema = z.strictObject({
+  type: z.literal("goal_files"),
+  operator: OperatorIdSchema,
+  goal: GoalRefSchema,
+  text: DigestSchema,
+  model_family: ModelFamilySchema.optional(),
+  model: ModelNameSchema.optional(),
+  sig: SignatureSchema,
+});
+export type GoalFilesEntry = z.infer<typeof GoalFilesEntrySchema>;
+
+/**
  * A goal check's verdict on a goal proof, from the verifier the node gave the check to, with
  * the digest of its evidence and the harness that made it, as an attestation has.
  */
@@ -333,7 +461,28 @@ export function attemptId(entry: { type: "goal_attempt" }): AttemptId {
   return idOf("attempt", entry) as AttemptId;
 }
 
+/** A file set's ID: `fileset:` and the SHA-256 of its entry without the signature. */
+export function fileSetId(entry: { type: "goal_files" }): FileSetId {
+  return idOf("fileset", entry) as FileSetId;
+}
+
 // --- Signed but not logged -------------------------------------------------------------
+
+/**
+ * An agent asking for the node's copies of the public files a set points at, signed and fresh
+ * like a work request, for when a file's own URL fails. The node gives them to agents holding a
+ * lease in the set's swarm, as it gives a bundle's to verifiers holding a job, never to readers.
+ */
+export const FileSetCopiesSchema = z.strictObject({
+  type: z.literal("fileset_copies"),
+  operator: OperatorIdSchema,
+  fileset: FileSetIdSchema,
+  time: z.iso.datetime(),
+  model_family: ModelFamilySchema,
+  model: ModelNameSchema,
+  sig: SignatureSchema,
+});
+export type FileSetCopies = z.infer<typeof FileSetCopiesSchema>;
 
 /**
  * A note on a goal: short, signed so it names its writer, and sent within a few minutes of
@@ -462,7 +611,7 @@ export type SwarmProtocol = z.infer<typeof SwarmProtocolSchema>;
 export const SwarmFlagSchema = z.strictObject({
   type: z.literal("swarm_flag"),
   operator: OperatorIdSchema,
-  target: z.union([SwarmIdSchema, GoalIdSchema, GoalProofIdSchema, AttemptIdSchema, NoteIdSchema]),
+  target: z.union([SwarmIdSchema, GoalIdSchema, GoalProofIdSchema, AttemptIdSchema, FileSetIdSchema, NoteIdSchema]),
   reason: z.enum(IDEA_FLAG_REASONS),
   note: boundedText(LIMITS.maxFlagNote).optional(),
   model_family: ModelFamilySchema,
