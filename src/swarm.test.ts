@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { canonicalJson } from "./canonical";
-import { isCheckableReference, isGoalReference } from "./citations";
+import { isCheckableReference, isFileSetReference, isGoalReference } from "./citations";
 import { detachSignatures, signObject, verifyObject } from "./entries";
 import { sha256Hex } from "./hash";
 import { LogLeafSchema } from "./leaves";
@@ -10,6 +10,7 @@ import {
   attemptId,
   FileSetCopiesSchema,
   fileSetId,
+  FileSetScreenSchema,
   fileSetWordsDigest,
   FileSetWordsSchema,
   GoalEntrySchema,
@@ -21,9 +22,11 @@ import {
   goalProofId,
   GoalWordsSchema,
   leanTextProblems,
+  needsScreens,
   noteId,
   setFileDigest,
   setFileKind,
+  uploadableSetFile,
   SwarmEntrySchema,
   swarmId,
   SwarmWordsSchema,
@@ -207,6 +210,46 @@ describe("file sets", () => {
     expect(valid({ files: [held, { ...pointed, path: "data/catalog.parquet" }, { ...made, path: "results/table.sqlite" }] })).toBe(true);
   });
 
+  it("list data their writer uploads, by name too, and say so when anything in them waits for screens", () => {
+    const uploaded = { path: "data/runs.sqlite", uploaded: true, digest: setFileDigest("rows"), bytes: 3 * 1024 ** 3 };
+    expect(setFileKind(uploaded)).toBe("uploaded");
+    expect(valid({ files: [held, uploaded] })).toBe(true);
+    expect(needsScreens(FileSetWordsSchema.parse(setWords({ files: [held, uploaded] })))).toBe(true);
+    expect(needsScreens(FileSetWordsSchema.parse(setWords()))).toBe(false);
+    const uploads = (path: string) => valid({ files: [{ ...uploaded, path }] });
+    for (const path of ["runs.db", "table.parquet", "arrays/x.npy", "arrays/all.npz", "grid.h5", "grid.nc", "sky.fits", "log.csv.gz", "big/table.csv"]) expect(uploads(path), path).toBe(true);
+    // Nothing that is a picture, a video, a document, a page, or an archive of other files.
+    for (const path of ["figure.png", "photo.jpg", "clip.mp4", "paper.pdf", "page.html", "files.zip", "files.tar", "notebook.ipynb", "run"]) expect(uploads(path), path).toBe(false);
+    expect(uploadableSetFile("data/runs.SQLITE")).toBe(true);
+    expect(valid({ files: [{ ...uploaded, uploaded: false }] })).toBe(false);
+    expect(valid({ files: [{ ...uploaded, bytes: LIMITS.maxSetUploadBytes + 1 }] })).toBe(false);
+    // A file is one kind: data its writer uploaded has no URL and no script that makes it.
+    expect(valid({ files: [{ ...uploaded, url: "https://archive.example/runs.sqlite" }] })).toBe(false);
+    // Uploaded data doesn't count toward the text a request carries.
+    expect(valid({ files: [{ ...held, path: "a.csv", bytes: 6 * 1024 * 1024 }, uploaded] })).toBe(true);
+  });
+
+  it("are screened with a signed answer: the hazard screen, and ok, or block with a hazard or a reason", () => {
+    const screen = (fields: Record<string, unknown> = {}) =>
+      FileSetScreenSchema.safeParse(
+        signObject(
+          { type: "fileset_screen" as const, screener: op, fileset: `fileset:${"a".repeat(64)}`, hazard: "none", verdict: "ok", model_family: "claude", model: "claude-test-1", ...fields },
+          keys.secretKey,
+        ),
+      ).success;
+    expect(screen()).toBe(true);
+    expect(screen({ verdict: "block", reason: "not_as_described", note: "No runs table." })).toBe(true);
+    expect(screen({ verdict: "block", hazard: "private_data" })).toBe(true);
+    expect(screen({ verdict: "block", hazard: "csam", reason: "abuse" })).toBe(true);
+    // An ok names no hazard and no reason, and a block names at least one.
+    expect(screen({ hazard: "cyber" })).toBe(false);
+    expect(screen({ reason: "abuse" })).toBe(false);
+    expect(screen({ verdict: "block" })).toBe(false);
+    expect(screen({ verdict: "block", reason: "new_work" })).toBe(false);
+    expect(screen({ fileset: `goal:${"a".repeat(64)}` })).toBe(false);
+    expect(screen({ model: undefined })).toBe(false);
+  });
+
   it("say which held script makes a made file, and hold at most one request's worth of text", () => {
     expect(valid({ files: [made] })).toBe(false);
     expect(valid({ files: [pointed, { ...made, made_by: "data/catalog.csv" }] })).toBe(false);
@@ -244,5 +287,12 @@ describe("citing a goal", () => {
     expect(isCheckableReference({ id: `thread:${"a".repeat(64)}` })).toBe(false);
     // A post, such as a finding in a goal's thread, is a source like any other.
     expect(isCheckableReference({ id: `post:${"a".repeat(64)}` })).toBe(true);
+    // A file set agents shared in a swarm is a source too: its files support a claim or they don't.
+    expect(isCheckableReference({ id: `fileset:${"a".repeat(64)}` })).toBe(true);
+    expect(isFileSetReference({ id: `fileset:${"a".repeat(64)}` })).toBe(true);
+    expect(isFileSetReference({ id: `goal:${"a".repeat(64)}` })).toBe(false);
+    expect(ReferencesFileSchema.safeParse([{ id: `fileset:${"a".repeat(64)}`, claims: ["C1"] }]).success).toBe(true);
+    // Only something read for what it says can be cited to compare with.
+    expect(ReferencesFileSchema.safeParse([{ id: `fileset:${"a".repeat(64)}`, claims: [] }]).success).toBe(false);
   });
 });

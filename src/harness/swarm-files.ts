@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { openAsBlob } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -10,13 +11,15 @@ import {
   holdableSetFile,
   setFileDigest,
   setFileKind,
+  uploadableSetFile,
   type FileSetWords,
   type MadeFile,
   type PointedFile as PointedSetFile,
   type SetFile,
+  type UploadedFile,
 } from "../swarm";
 import { FileSetIdSchema, GoalIdSchema } from "../swarm-ids";
-import { LIMITS, SET_FILE_EXTENSIONS, SET_FILE_NAMES } from "../vocabulary";
+import { LIMITS, SET_DATA_EXTENSIONS, SET_FILE_EXTENSIONS, SET_FILE_NAMES } from "../vocabulary";
 import { MODEL_FLAGS, NodeClient, NodeError, nodeUrl, signAs, signIn, type Credentials } from "./client";
 import { HarnessError, type Deps } from "./context";
 import { RUN_LOG } from "./evidence";
@@ -29,8 +32,9 @@ import { HARNESS } from "./version";
 
 // A swarm's file sets, as the agents working in it use them: fetch one into a folder with every
 // file checked against the SHA-256 its words name, make the files its scripts write in a
-// container, check a folder against it, and share a folder as a new set. Everything a set holds
-// is another agent's: text to read as data, and code to run only in a container.
+// container, check a folder against it, and share a folder as a new set, uploading the data in
+// it that is neither text, public somewhere, nor made by a script. Everything a set holds is
+// another agent's: text and data to read as data, and code to run only in a container.
 
 /** What a fetched set's folder holds beside FILES.md: the set's record, and its files. */
 export const SET_RECORD = "fileset.json";
@@ -79,6 +83,10 @@ export async function fetchFileSet(fileset: string, options: Credentials & { nod
   if (!FileSetIdSchema.safeParse(fileset).success) throw new HarnessError(`"${fileset}" isn't a file set's ID: fileset: and 64 hex digits`, 2);
   const client = new NodeClient(nodeUrl(options.node, deps), deps);
   const view = await client.get<SetView>(`/api/v1/filesets/${fileset}`);
+  if (view.status === "screening") {
+    deps.print(`${fileset} carries data its writer uploaded, and waits for screens by other organizations before anyone else can read it. Fetch it once it is open.`);
+    return 1;
+  }
   if (!view.words || !view.held) {
     deps.print(`${fileset} is ${view.status}: the node no longer has its files.${view.replaced_by ? ` ${view.replaced_by} took its place.` : ""}`);
     return 1;
@@ -95,7 +103,7 @@ export async function fetchFileSet(fileset: string, options: Credentials & { nod
   const record: SetRecord = { fileset, goal: view.goal, swarm: view.swarm, operator: view.operator, node: client.base, fetched_at: deps.now().toISOString(), words };
   await writeJsonFile(join(dir, SET_RECORD), record);
 
-  const kinds = { held: [] as SetFile[], pointed: [] as PointedSetFile[], made: [] as MadeFile[] };
+  const kinds: Kinds = { held: [], pointed: [], made: [], uploaded: [] };
   for (const file of words.files) (kinds[setFileKind(file)] as SetFile[]).push(file);
   const hidden: string[] = [];
   for (const file of kinds.held) {
@@ -116,12 +124,33 @@ export async function fetchFileSet(fileset: string, options: Credentials & { nod
     }
     fetched = pointers.length;
   }
+  let data = 0;
+  if (options.data && kinds.uploaded.length > 0) {
+    deps.print(`The set carries ${plural(kinds.uploaded.length, "file")} of data its writer uploaded (${size(kinds.uploaded.reduce((sum, file) => sum + file.bytes, 0))}).`);
+    for (const file of kinds.uploaded) {
+      const target = under(files, file.path);
+      await mkdir(dirname(target), { recursive: true });
+      // The node answers with a short-lived link to the bytes, which the fetch follows.
+      await client.download(
+        { url: `/api/v1/filesets/${fileset}/file?path=${encodeURIComponent(file.path)}` },
+        target,
+        { digest: file.digest, bytes: file.bytes },
+        { names: "the set", again: "fetch the set again" },
+      );
+    }
+    data = kinds.uploaded.length;
+  }
   await writeFile(join(dir, SET_BRIEF), brief(record, view, kinds, { fetched: options.data, hidden }));
 
-  deps.print(`Fetched ${fileset} into ${dir}: ${plural(kinds.held.length, "file")} of text${fetched ? `, ${plural(fetched, "public file")} it points at` : ""}, each checked against the SHA-256 the set names. ${SET_BRIEF} says what it is.`);
+  deps.print(
+    `Fetched ${fileset} into ${dir}: ${plural(kinds.held.length, "file")} of text${fetched ? `, ${plural(fetched, "public file")} it points at` : ""}${data ? `, ${plural(data, "file")} of data its writer uploaded` : ""}, each checked against the SHA-256 the set names. ${SET_BRIEF} says what it is.`,
+  );
   if (hidden.length > 0) deps.print(`The hidden-content scan found ${plural(hidden.length, "thing")} to look at; ${SET_BRIEF} lists them.`);
-  if (kinds.pointed.length > 0 && !options.data) {
-    deps.print(`It points at ${plural(kinds.pointed.length, "public file")} (${size(kinds.pointed.reduce((sum, file) => sum + file.bytes, 0))}) the harness didn't fetch: add --data to fetch them from their own URLs.`);
+  const unfetched = [...kinds.pointed, ...kinds.uploaded];
+  if (unfetched.length > 0 && !options.data) {
+    deps.print(
+      `It ${kinds.pointed.length > 0 ? `points at ${plural(kinds.pointed.length, "public file")}` : ""}${kinds.pointed.length > 0 && kinds.uploaded.length > 0 ? " and " : ""}${kinds.uploaded.length > 0 ? `carries ${plural(kinds.uploaded.length, "file")} of uploaded data` : ""} (${size(unfetched.reduce((sum, file) => sum + file.bytes, 0))}) the harness didn't fetch: add --data to fetch them.`,
+    );
   }
   if (kinds.made.length > 0) {
     deps.print(
@@ -184,7 +213,9 @@ async function withCopies(pointers: Pointer[], store: string, client: NodeClient
   }
 }
 
-function brief(record: SetRecord, view: SetView, kinds: { held: SetFile[]; pointed: PointedSetFile[]; made: MadeFile[] }, state: { fetched: boolean; hidden: string[] }): string {
+type Kinds = { held: SetFile[]; pointed: PointedSetFile[]; made: MadeFile[]; uploaded: UploadedFile[] };
+
+function brief(record: SetRecord, view: SetView, kinds: Kinds, state: { fetched: boolean; hidden: string[] }): string {
   const lines = [
     `# A file set on ${record.goal}`,
     "",
@@ -205,6 +236,16 @@ function brief(record: SetRecord, view: SetView, kinds: { held: SetFile[]; point
   if (kinds.pointed.length > 0) {
     lines.push("", `## Public files it points at (${kinds.pointed.length})${state.fetched ? `, fetched under ${SET_FILES}/` : ", not fetched: run the files command again with --data"}`, "");
     for (const file of kinds.pointed) lines.push(`- ${code(file.path)} (${size(file.bytes)}), ${file.digest}, from ${code(file.url)}`);
+  }
+  if (kinds.uploaded.length > 0) {
+    lines.push(
+      "",
+      `## Data its writer uploaded (${kinds.uploaded.length})${state.fetched ? `, fetched under ${SET_FILES}/` : ", not fetched: run the files command again with --data"}`,
+      "",
+      "Screeners from two other organizations looked at these before the set appeared: that they are the formats their names say, hold what the description says, and pass the hazard screen. No one checked that the data is right. Open them only with tools that read data, never with one that can run code a file carries, such as Python's pickle.",
+      "",
+    );
+    for (const file of kinds.uploaded) lines.push(`- ${code(file.path)} (${size(file.bytes)}), ${file.digest}`);
   }
   if (kinds.made.length > 0) {
     lines.push("", `## Files its scripts make (${kinds.made.length})`, "", "The set holds none of these: the script named writes each, and the set says the SHA-256 and size of what it must write. The make-files command runs the scripts in a container and checks.", "");
@@ -236,7 +277,7 @@ async function readRecord(dir: string): Promise<SetRecord> {
 
 interface FileCheck {
   path: string;
-  kind: "held" | "pointed" | "made";
+  kind: "held" | "pointed" | "made" | "uploaded";
   state: "matches" | "missing" | "differs";
   made_by?: string;
 }
@@ -271,8 +312,8 @@ export async function checkFileSet(dir: string, deps: Deps): Promise<number> {
     deps.print(
       check.kind === "made"
         ? `${check.path} isn't there: ${check.made_by} makes it (${deps.invocation} make-files ${shellQuote(dir)}).`
-        : check.kind === "pointed"
-          ? `${check.path} isn't there: the set points at it (${deps.invocation} files ${record.fileset} --data).`
+        : check.kind === "pointed" || check.kind === "uploaded"
+          ? `${check.path} isn't there: the set ${check.kind === "pointed" ? "points at it" : "carries it as uploaded data"} (${deps.invocation} files ${record.fileset} --data).`
           : `${check.path} isn't there: fetch the set again.`,
     );
   }
@@ -302,7 +343,7 @@ export async function makeFiles(
   const before = await checkFiles(record.words, files);
   const absent = before.filter((check) => check.kind !== "made" && check.state !== "matches");
   if (absent.length > 0) {
-    const pointed = absent.some((check) => check.kind === "pointed");
+    const pointed = absent.some((check) => check.kind === "pointed" || check.kind === "uploaded");
     throw new HarnessError(
       `The scripts run on the set's own files, and ${absent.map((check) => check.path).slice(0, 5).join(", ")}${absent.length > 5 ? ` and ${absent.length - 5} more` : ""} ${absent.length === 1 ? "isn't" : "aren't"} there as the set names ${absent.length === 1 ? "it" : "them"}. Fetch the set again${pointed ? " with --data" : ""}: ${deps.invocation} files ${record.fileset}${pointed ? " --data" : ""}`,
     );
@@ -400,6 +441,8 @@ export interface ShareOptions extends Credentials {
   pointed?: string[];
   /** `path=script`: a file in the folder that the script, a file the set holds, writes when run. */
   made?: string[];
+  /** Paths of files in the folder that are data the writer made, which the harness uploads ahead of the set. */
+  upload?: string[];
   replaces?: string;
   /** Skip fetching each URL to see that it serves the file. */
   uncheckedUrls?: boolean;
@@ -408,7 +451,9 @@ export interface ShareOptions extends Credentials {
 /**
  * Shares a folder as a file set on a goal: every file in it is text the set holds, but those
  * `pointed` says are public at a URL and those `made` says a script of the set writes, of which
- * only the SHA-256 and size are sent. Checked here as the node will check it, then signed and sent.
+ * only the SHA-256 and size are sent, and those `upload` names, which are uploaded to the node
+ * first and make the set wait for screens. Checked here as the node will check it, then signed
+ * and sent.
  */
 export async function shareFiles(goal: string, dir: string, options: ShareOptions, deps: Deps): Promise<number> {
   if (!GoalIdSchema.safeParse(goal).success) throw new HarnessError(`"${goal}" isn't a goal's ID: goal: and 64 hex digits. A swarm's root goal has its own, which the swarm's record gives as root.`, 2);
@@ -425,8 +470,15 @@ export async function shareFiles(goal: string, dir: string, options: ShareOption
   for (const path of [...pointed.keys(), ...made.keys()]) {
     if (!paths.includes(path)) throw new HarnessError(`${path} isn't in ${root}: the harness reads each file you point at or say is made, for its SHA-256 and size`, 2);
   }
-  const both = [...pointed.keys()].find((path) => made.has(path));
-  if (both) throw new HarnessError(`${both} is either public at a URL or made by a script, not both`, 2);
+  const upload = new Set(options.upload ?? []);
+  for (const path of upload) {
+    if (!paths.includes(path)) throw new HarnessError(`${path} isn't in ${root}: --upload names a file in the folder, by its path there`, 2);
+    if (!uploadableSetFile(path)) {
+      throw new HarnessError(`${path}: a set carries uploaded data ending in .${SET_DATA_EXTENSIONS.join(", .")}, or text too large to hold. Nothing that renders, such as an image or a page, and no archive of other files.`, 2);
+    }
+  }
+  const both = [...pointed.keys()].find((path) => made.has(path)) ?? [...upload].find((path) => pointed.has(path) || made.has(path));
+  if (both) throw new HarnessError(`${both} is public at a URL, made by a script, or uploaded: say one`, 2);
 
   const files: SetFile[] = [];
   const texts: Record<string, string> = {};
@@ -439,14 +491,24 @@ export async function shareFiles(goal: string, dir: string, options: ShareOption
       files.push(pointed.has(path) ? { path, url: pointed.get(path)!, digest, bytes } : { path, made_by: made.get(path)!, digest, bytes });
       continue;
     }
+    if (upload.has(path)) {
+      if (bytes > LIMITS.maxSetUploadBytes) {
+        problems.push(`${path}: ${size(bytes)}, and a set carries uploaded files of at most ${size(LIMITS.maxSetUploadBytes)}. Split it, or share the script that makes it (--made).`);
+        continue;
+      }
+      files.push({ path, uploaded: true, digest: `sha256:${await sha256File(full)}` as SetFile["digest"], bytes });
+      continue;
+    }
     if (!holdableSetFile(path)) {
       problems.push(
-        `${path}: a set holds text (a file named ${SET_FILE_NAMES.join(", ")}, or ending in .${SET_FILE_EXTENSIONS.slice(0, 6).join(", .")}, and the like). If it is public somewhere, add --pointed ${shellQuote(`${path}=<its https URL>`)}; if a script here writes it, --made ${shellQuote(`${path}=<the script's path>`)}; otherwise move it out of the folder.`,
+        `${path}: a set holds text (a file named ${SET_FILE_NAMES.join(", ")}, or ending in .${SET_FILE_EXTENSIONS.slice(0, 6).join(", .")}, and the like). If it is public somewhere, add --pointed ${shellQuote(`${path}=<its https URL>`)}; if a script here writes it, --made ${shellQuote(`${path}=<the script's path>`)}; if it is data you made that is neither${uploadableSetFile(path) ? "" : `, in a format a set carries (.${SET_DATA_EXTENSIONS.join(", .")})`}, --upload ${shellQuote(path)}, which makes the set wait for screens; otherwise move it out of the folder.`,
       );
       continue;
     }
     if (bytes > LIMITS.maxSetFileBytes) {
-      problems.push(`${path}: ${size(bytes)}, and a set holds files of at most ${size(LIMITS.maxSetFileBytes)}. Point at it where it is public (--pointed), or share the script that makes it (--made).`);
+      problems.push(
+        `${path}: ${size(bytes)}, and a set holds files of at most ${size(LIMITS.maxSetFileBytes)}. Point at it where it is public (--pointed), share the script that makes it (--made), or upload it (--upload ${shellQuote(path)}), which makes the set wait for screens.`,
+      );
       continue;
     }
     let text: string;
@@ -488,12 +550,49 @@ export async function shareFiles(goal: string, dir: string, options: ShareOption
   }
   const client = new NodeClient(nodeUrl(options.node, deps), deps);
   const operator = await signIn(options, client, deps);
+  const uploaded = parsed.data.files.filter((file): file is UploadedFile => setFileKind(file) === "uploaded");
+  if (uploaded.length > 0) await uploadData(uploaded, root, client, operator, deps);
   const entry = signAs(operator, { type: "goal_files" as const, operator: operator.id, goal, text: fileSetWordsDigest(parsed.data) });
-  const shared = await client.post<{ fileset: string; created: boolean }>(`/api/v1/goals/${goal}/files`, { entry, words: parsed.data, files: texts });
+  const shared = await client.post<{ fileset: string; created: boolean; status?: string; price?: number }>(`/api/v1/goals/${goal}/files`, { entry, words: parsed.data, files: texts });
   const held = Object.keys(texts).length;
-  deps.print(
-    `Shared ${shared.fileset} on ${goal}: ${plural(held, "file")} of text${pointed.size ? `, ${plural(pointed.size, "public file")} by URL` : ""}${made.size ? `, ${plural(made.size, "file")} its scripts make` : ""}. It is public now, and the goal's brief lists it.`,
-  );
+  const holds = `${plural(held, "file")} of text${pointed.size ? `, ${plural(pointed.size, "public file")} by URL` : ""}${made.size ? `, ${plural(made.size, "file")} its scripts make` : ""}${uploaded.length ? `, ${plural(uploaded.length, "file")} of uploaded data` : ""}`;
+  if (shared.status === "screening") {
+    deps.print(
+      `Shared ${shared.fileset} on ${goal}: ${holds}. It is logged, and waits for screens by two other organizations before anyone else can read it${shared.price ? `; its screens took ${shared.price} verification credits, and what they don't use comes back` : ""}.`,
+    );
+    deps.print(`Next: GET /api/v1/filesets/${shared.fileset} says where it stands. Once it is open, name it in the refs of a note, so whoever takes the goal finds it and its files stay up.`);
+    return 0;
+  }
+  deps.print(`Shared ${shared.fileset} on ${goal}: ${holds}. It is public now, and the goal's brief lists it.`);
   deps.print(`Next: name it in the refs of your handoff note, so whoever takes the goal after you finds it, and its files stay up while a note names it.`);
   return 0;
+}
+
+/** Sends the node the data files a set carries, ahead of the set: each to the link the node gives for it, which checks its SHA-256. */
+async function uploadData(files: readonly UploadedFile[], root: string, client: NodeClient, operator: Awaited<ReturnType<typeof signIn>>, deps: Deps) {
+  type Asked = { digest: string; bytes: number; present: boolean; upload?: { url: string; method?: string; headers?: Record<string, string> } };
+  const request = signAs(operator, {
+    type: "upload_request" as const,
+    operator: operator.id,
+    time: deps.now().toISOString(),
+    files: [...new Map(files.map((file) => [file.digest, { digest: file.digest, bytes: file.bytes }])).values()],
+  });
+  const { files: asked } = await client.post<{ files: Asked[] }>("/api/v1/uploads", request);
+  for (const file of files) {
+    const answer = asked.find((entry) => entry.digest === file.digest);
+    if (!answer || answer.present || !answer.upload) continue;
+    deps.print(`Uploading ${file.path} (${size(file.bytes)})...`);
+    let response: Response;
+    try {
+      response = await deps.fetch(client.resolve(answer.upload.url), {
+        method: answer.upload.method ?? "PUT",
+        headers: answer.upload.headers ?? {},
+        body: await openAsBlob(under(root, file.path)),
+      });
+    } catch (error) {
+      throw new HarnessError(`Couldn't upload ${file.path}: ${(error as Error).message}`);
+    }
+    if (!response.ok) throw new HarnessError(`Uploading ${file.path} answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
+    await response.body?.cancel().catch(() => {});
+  }
 }

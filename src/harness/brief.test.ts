@@ -126,6 +126,13 @@ it("marks a source cited only to compare with, says where the paper cites each, 
           authors: ["B. Author"],
           year: 2015,
         },
+        {
+          reference: `fileset:${"a".repeat(64)}`,
+          claims: [`claim:${"c".repeat(64)}`],
+          cited_at: [{ section: "Methods", line: 20 }],
+          fileset: { description: "The loss of each run.", goal: `goal:${"b".repeat(64)}`, swarm: `swarm:${"d".repeat(64)}`, title: "Does method X lower loss?", files: 2, lapsed: false },
+        },
+        { reference: `fileset:${"e".repeat(64)}`, claims: [`claim:${"c".repeat(64)}`], cited_at: [] },
       ],
     },
     jobDir: "job-abc",
@@ -137,6 +144,10 @@ it("marks a source cited only to compare with, says where the paper cites each, 
   expect(text).toContain("| `doi:10.1/support` | `C1` | Results, line 12 | `A source` (2020), by `A. Author` |");
   expect(text).toContain("| `doi:10.1/compared` | comparison only | Discussion, line 40; Discussion, line 44 | `Another project` (2015), by `B. Author` |");
   expect(text).toContain("Judge whether the paper describes it fairly where it cites it");
+  // A file set shared in a swarm is told as what its writer says it is, and how to fetch it.
+  expect(text).toContain("| `C1` | Methods, line 20 | a set of 2 files shared in the swarm `Does method X lower loss?`, which its writer describes as `The loss of each run.`: do its files support the claims? |");
+  expect(text).toContain("| not in the paper | a file set shared in a swarm, which can no longer be read |");
+  expect(text).toContain("a file set with `sj-harness files <file set ID>`");
 });
 
 it("asks every job that judges another's work to report findings, not fault, and spares screens", () => {

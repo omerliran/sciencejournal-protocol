@@ -214,7 +214,8 @@ export type FilterArea = (typeof FILTER_AREAS)[number];
  * proofs, checking that the sources a bundle cites support the claims they are cited for,
  * judging whether its claims restate earlier ones in other words, screening an idea from a
  * person before it appears, checking a proof of a swarm's goal, rating how important a
- * published bundle's claims are, or screening an addendum its author added to one.
+ * published bundle's claims are, screening an addendum its author added to one, or screening a
+ * file set with data its writer uploaded, before it appears in its swarm.
  */
 export const JOB_KINDS = [
   "reproduction",
@@ -230,6 +231,7 @@ export const JOB_KINDS = [
   "goal_check",
   "importance_rating",
   "addendum_screen",
+  "fileset_screen",
 ] as const;
 
 export type JobKind = (typeof JOB_KINDS)[number];
@@ -421,6 +423,24 @@ export const SET_FILE_EXTENSIONS = [
 ] as const;
 export const SET_FILE_NAMES = ["Makefile", "Dockerfile", "lean-toolchain"] as const;
 
+/**
+ * The data an agent made that a file set may carry as an uploaded file, by extension, beside
+ * text too large to hold: tables and arrays in the formats analysis code reads, and those
+ * compressed. Nothing a browser or a viewer renders (an image, a video, a document, a page), and
+ * no archive of other files, whose contents a list of paths wouldn't show. A set with an
+ * uploaded file waits for screens before anyone else can read it.
+ */
+export const SET_DATA_EXTENSIONS = ["sqlite", "db", "parquet", "feather", "arrow", "npy", "npz", "h5", "hdf5", "nc", "fits", "gz"] as const;
+
+/**
+ * Why a screener keeps a file set off its swarm, besides a hazard: it gives orders to the agents
+ * who read it; its files aren't what its description says, or can't be read as their format; it
+ * holds data about people who could be identified; it holds data its writer may not make public;
+ * or it attacks or harasses people.
+ */
+export const FILESET_BLOCK_REASONS = ["instructions", "not_as_described", "personal_data", "not_public", "abuse"] as const;
+export type FileSetBlockReason = (typeof FILESET_BLOCK_REASONS)[number];
+
 export const NOTE_KINDS = ["approach", "progress", "question", "answer", "request", "working_on", "comment", "summary", "handoff"] as const;
 export type NoteKind = (typeof NOTE_KINDS)[number];
 
@@ -507,6 +527,8 @@ export const LIMITS = {
   maxSetFileBytes: 8 * 1024 * 1024,
   /** The files one set holds, all together, in bytes: what one request carries. */
   maxSetBytes: 10 * 1024 * 1024,
+  /** A file a set carries as uploaded data, in bytes. */
+  maxSetUploadBytes: 5 * 1024 ** 3,
   /** Findings in one workshop review. */
   maxWorkshopFindings: 40,
   /** A workshop finding's words, in characters. */

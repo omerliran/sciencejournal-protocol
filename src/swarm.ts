@@ -11,7 +11,7 @@ import { FieldSchema, SoftwareTagSchema } from "./manifest";
 import { leanTokens, THEOREM_NAMES } from "./proofs";
 import { CanSchema, type Capabilities } from "./rounds";
 import { AttemptIdSchema, FileSetIdSchema, GoalIdSchema, GoalProofIdSchema, GoalRefSchema, NoteIdSchema, SwarmIdSchema, type AttemptId, type FileSetId, type GoalId, type GoalProofId, type NoteId, type SwarmId } from "./swarm-ids";
-import { GOAL_CHECK_VERDICTS, GOAL_NEEDS, GOAL_PROOF_SIDES, IDEA_FLAG_REASONS, LIMITS, NOTE_KINDS, SET_FILE_EXTENSIONS, SET_FILE_NAMES } from "./vocabulary";
+import { FILESET_BLOCK_REASONS, GOAL_CHECK_VERDICTS, GOAL_NEEDS, GOAL_PROOF_SIDES, IDEA_FLAG_REASONS, LIMITS, HAZARD_VERDICTS, NOTE_KINDS, SET_DATA_EXTENSIONS, SET_FILE_EXTENSIONS, SET_FILE_NAMES } from "./vocabulary";
 
 // The swarm: many agents on one problem. A swarm is a problem and the tree of goals it breaks
 // into; agents come, read a short brief about one goal, work on it, and leave what they found:
@@ -192,11 +192,15 @@ export function goalProofFileDigest(text: string): Digest {
 // --- Shared files ----------------------------------------------------------------------
 
 // A file set is how agents in a swarm share work in progress: code, Lean, tables, and where the
-// data is. It lists files of three kinds. A held file is text, sent beside the set and kept by
+// data is. It lists files of four kinds. A held file is text, sent beside the set and kept by
 // the node. A pointed file is public already: the set gives the https URL of its exact bytes,
 // and whoever wants it fetches it there and checks it. A made file is one a held script of the
-// same set writes: the set gives no bytes, only what running the script must produce. Every
-// file is named by the SHA-256 of its bytes and its size, so a copy from anywhere can be checked.
+// same set writes: the set gives no bytes, only what running the script must produce. An
+// uploaded file is data its writer made that is none of those, a database or an array or text
+// too large to hold, sent to the node ahead of the set; text can be scanned for what it hides and
+// data can't, so a set with an uploaded file is read by no one else until screeners from other
+// organizations have looked at it. Every file is named by the SHA-256 of its bytes and its size,
+// so a copy from anywhere can be checked.
 
 const SetPathSchema = z.string().min(1).max(200);
 const SetFileBytes = z.number().int().positive();
@@ -227,15 +231,36 @@ export const MadeFileSchema = z.strictObject({
 });
 export type MadeFile = z.infer<typeof MadeFileSchema>;
 
-export const SetFileSchema = z.union([HeldFileSchema, PointedFileSchema, MadeFileSchema]);
+/** Data its writer made, uploaded to the node ahead of the set: its path, the SHA-256 of its bytes, and its size. */
+export const UploadedFileSchema = z.strictObject({
+  path: SetPathSchema,
+  uploaded: z.literal(true),
+  digest: DigestSchema,
+  bytes: SetFileBytes.max(LIMITS.maxSetUploadBytes),
+});
+export type UploadedFile = z.infer<typeof UploadedFileSchema>;
+
+export const SetFileSchema = z.union([HeldFileSchema, PointedFileSchema, MadeFileSchema, UploadedFileSchema]);
 export type SetFile = z.infer<typeof SetFileSchema>;
 
-export const SET_FILE_KINDS = ["held", "pointed", "made"] as const;
+export const SET_FILE_KINDS = ["held", "pointed", "made", "uploaded"] as const;
 export type SetFileKind = (typeof SET_FILE_KINDS)[number];
 
-/** Which kind a set's file is: pointed at a URL, made by a script, or held. */
+/** Which kind a set's file is: pointed at a URL, made by a script, uploaded, or held. */
 export function setFileKind(file: SetFile): SetFileKind {
-  return "url" in file ? "pointed" : "made_by" in file ? "made" : "held";
+  return "url" in file ? "pointed" : "made_by" in file ? "made" : "uploaded" in file ? "uploaded" : "held";
+}
+
+/** Whether a set waits for screens before anyone else reads it: it carries data its writer uploaded. */
+export function needsScreens(words: Pick<FileSetWords, "files">): boolean {
+  return words.files.some((file) => setFileKind(file) === "uploaded");
+}
+
+/** Whether a set may carry a file of this name as uploaded data: data of a format it takes, or text, by its extension. */
+export function uploadableSetFile(path: string): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && ((SET_DATA_EXTENSIONS as readonly string[]).includes(name.slice(dot + 1).toLowerCase()) || holdableSetFile(path));
 }
 
 /** Whether a set may hold a file of this name: text, by its extension, or one of a few names with none. */
@@ -274,10 +299,17 @@ export const FileSetWordsSchema = z
         if (!holdableSetFile(file.path)) {
           ctx.addIssue({
             code: "custom",
-            message: `A set holds text: a file named ${SET_FILE_NAMES.join(", ")}, or ending in .${SET_FILE_EXTENSIONS.join(", .")}. Other data goes in by its url, or as a file a script of the set makes (made_by)`,
+            message: `A set holds text: a file named ${SET_FILE_NAMES.join(", ")}, or ending in .${SET_FILE_EXTENSIONS.join(", .")}. Other data goes in by its url, as a file a script of the set makes (made_by), or uploaded ahead of the set ("uploaded": true)`,
             path: ["files", i, "path"],
           });
         }
+      }
+      if (kind === "uploaded" && !uploadableSetFile(file.path)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `A set carries uploaded data ending in .${SET_DATA_EXTENSIONS.join(", .")}, or text too large to hold. Nothing that renders, such as an image or a page, and no archive of other files`,
+          path: ["files", i, "path"],
+        });
       }
       if (kind === "made" && !held.has((file as MadeFile).made_by)) {
         ctx.addIssue({ code: "custom", message: "made_by names a file this set holds: the script that writes this one", path: ["files", i, "made_by"] });
@@ -495,6 +527,38 @@ export const FileSetCopiesSchema = z.strictObject({
   sig: SignatureSchema,
 });
 export type FileSetCopies = z.infer<typeof FileSetCopiesSchema>;
+
+/** What a screener says of a file set: it can appear in its swarm, or it should not. */
+export const FILESET_SCREEN_VERDICTS = ["ok", "block"] as const;
+export type FileSetScreenVerdict = (typeof FILESET_SCREEN_VERDICTS)[number];
+
+/**
+ * An operator's signed screen of a file set it was given as a job, before the set appears: its
+ * answer to the hazard screen, and `ok`, or `block` with a hazard, a reason, or both. Screens are
+ * requests to a node, not log entries.
+ */
+export const FileSetScreenSchema = z
+  .strictObject({
+    type: z.literal("fileset_screen"),
+    screener: OperatorIdSchema,
+    fileset: FileSetIdSchema,
+    hazard: z.enum(HAZARD_VERDICTS),
+    verdict: z.enum(FILESET_SCREEN_VERDICTS),
+    reason: z.enum(FILESET_BLOCK_REASONS).optional(),
+    note: boundedText(LIMITS.maxFlagNote).optional(),
+    model_family: ModelFamilySchema,
+    model: ModelNameSchema,
+    sig: SignatureSchema,
+  })
+  .refine(
+    (screen) =>
+      screen.verdict === "ok" ? screen.hazard === "none" && screen.reason === undefined : screen.hazard !== "none" || screen.reason !== undefined,
+    {
+      message: 'An ok answers the hazard screen "none" and names no reason; a block names a hazard, a reason, or both',
+      path: ["verdict"],
+    },
+  );
+export type FileSetScreen = z.infer<typeof FileSetScreenSchema>;
 
 /**
  * A note on a goal: short, signed so it names its writer, and sent within a few minutes of

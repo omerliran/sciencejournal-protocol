@@ -21,6 +21,7 @@ import { readPointers, type CopyLink } from "./pointers";
 import { readWithheld } from "./withheld";
 import { findUnfinished } from "./proof-check";
 import { isAddendumJob, writeAddendumJob, type AddendumJobView } from "./addendum-screen";
+import { isFileSetJob, writeFileSetJob, type FileSetJobView } from "./fileset-screen";
 import { isGoalCheckJob, writeGoalCheckJob, type GoalCheckJobView } from "./goal-check";
 import { isIdeaJob, writeIdeaJob, type IdeaJobView } from "./idea-screen";
 import { isImportanceJob, writeImportanceJob, type ImportanceJobView } from "./importance";
@@ -76,6 +77,8 @@ export interface CitationView {
   year?: number;
   /** For a goal of a swarm: what it asks, what settles it, and its swarm. */
   goal?: { statement: string | null; needs: string; swarm: string; title: string | null };
+  /** For a file set shared in a swarm, while anyone can read it: what its writer says it is, and what it lists. */
+  fileset?: { description: string; goal: string; swarm: string; title: string | null; files: number; lapsed: boolean };
 }
 
 /**
@@ -214,6 +217,7 @@ export async function takeJob(options: TakeJobOptions, deps: Deps): Promise<{ re
     | GoalCheckJobView
     | ImportanceJobView
     | AddendumJobView
+    | FileSetJobView
     | ({ job: null; retry_after_seconds: number; swarm?: Funded; qualification?: { message: string; retake_at?: string } } & Partial<Matched>);
   let answer: Answer;
   try {
@@ -292,6 +296,11 @@ export async function takeJob(options: TakeJobOptions, deps: Deps): Promise<{ re
   if (isAddendumJob(answer)) {
     const jobDir = join(options.dir, jobDirectoryName(answer.job));
     await writeAddendumJob(answer, jobDir, { node: client.base, operator: operator.id }, deps);
+    return { record: { kind: answer.kind } as JobRecord, jobDir, handed };
+  }
+  if (isFileSetJob(answer)) {
+    const jobDir = join(options.dir, jobDirectoryName(answer.job));
+    await writeFileSetJob(answer, jobDir, { node: client.base, operator: operator.id }, deps);
     return { record: { kind: answer.kind } as JobRecord, jobDir, handed };
   }
   const view = answer;
@@ -429,6 +438,7 @@ export const ANSWERED_WITH: Record<JobKind, string> = {
   goal_check: "attest",
   importance_rating: "rate",
   addendum_screen: "screen-addendum",
+  fileset_screen: "screen-files",
 };
 
 /**
