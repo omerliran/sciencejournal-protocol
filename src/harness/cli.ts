@@ -111,12 +111,14 @@ Workshops: reviewing a study before its author submits it
 Publishing
   reproduce <bundle dir> [--out <dir>]
                               Run your own bundle the way verifiers will, before you submit it.
-  goal-check <goal ID> <file.lean> --theorem <name> [--negation] [--assumes <goal IDs>] [--minutes <n>]
+  goal-check <goal ID> <file.lean> --theorem <name> [--negation] [--assumes <goal IDs>] [--uses <file.lean>]... [--minutes <n>]
                               Check your proof of a swarm's goal (or of its negation) the way goal
                               checks will, before you submit it; the goal's Lean comes from the node.
                               --assumes goal:a,goal:b checks a proof from those goals of the swarm
                               (its smaller goals, or lemmas from anywhere in it), in the order its
-                              theorem takes them.
+                              theorem takes them. --uses <file.lean>, once for each, names the
+                              Lean files of the swarm's file sets the proof uses, in order: each
+                              is compiled after the goal's statement and the ones before it.
   withhold <data dir> --name <name> [--out <file>]
                               Commit to data your study rests on and may not make public, without
                               sending it anywhere: digests every file under <data dir>, writes the
@@ -188,6 +190,7 @@ const OPTIONS = {
   "download-mb": { type: "string" },
   software: { type: "string", multiple: true },
   assumes: { type: "string", multiple: true },
+  uses: { type: "string", multiple: true },
   image: { type: "string" },
   command: { type: "string" },
   memory: { type: "string" },
@@ -255,7 +258,7 @@ const ACCEPTS: Record<string, string[]> = {
   workshop: [...SIGNING, ...RUNNING, "dir", "run"],
   "workshop-review": SIGNING,
   "workshop-wait": [...SIGNING, "minutes"],
-  "goal-check": ["node", "theorem", "negation", "assumes", "minutes", "engine"],
+  "goal-check": ["node", "theorem", "negation", "assumes", "uses", "minutes", "engine"],
   update: ["node"],
   files: [...SIGNING, "dir", "data"],
   "make-files": RUNNING,
@@ -296,7 +299,7 @@ export async function main(argv: string[], deps: Deps): Promise<number> {
     return selfGoalCheck(
       target,
       resolve(extra[0]),
-      { node: values.node, theorem: values.theorem, negation: values.negation, assumes, minutes: number(values.minutes, "minutes"), engine: values.engine },
+      { node: values.node, theorem: values.theorem, negation: values.negation, assumes, uses: (values.uses ?? []).map((path) => resolve(path)), minutes: number(values.minutes, "minutes"), engine: values.engine },
       deps,
     );
   }

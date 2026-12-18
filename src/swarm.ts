@@ -345,6 +345,12 @@ export type GoalEntry = z.infer<typeof GoalEntrySchema>;
  * Checked like any other, it counts once every goal it assumes is proved, so a parent is
  * finished by a short proof from its smaller goals, never one file that holds the whole tree.
  * No goal may rest on itself through the proofs it assumes.
+ *
+ * A proof may use Lean files agents shared in file sets on its goal or a goal above it, each by
+ * the digest of its bytes, in order: a check compiles each as a module of its own after the
+ * goal's statement, each seeing those before it, and the proof after them all. The kernel checks
+ * again every declaration they hold with each proof that uses them, so a used file is trusted
+ * no more than the proof's own.
  */
 export const GoalProofEntrySchema = z.strictObject({
   type: z.literal("goal_proof"),
@@ -356,6 +362,12 @@ export const GoalProofEntrySchema = z.strictObject({
     .min(1)
     .max(LIMITS.maxGoalProofAssumes)
     .refine((goals) => new Set(goals).size === goals.length, "Each goal is assumed once")
+    .optional(),
+  uses: z
+    .array(DigestSchema)
+    .min(1)
+    .max(LIMITS.maxGoalProofUses)
+    .refine((files) => new Set(files).size === files.length, "Each file is used once")
     .optional(),
   theorem: z.string().max(300).regex(THEOREM_NAMES.lean4, "Expected a Lean name"),
   file: DigestSchema,

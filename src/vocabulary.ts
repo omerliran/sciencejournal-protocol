@@ -495,6 +495,8 @@ export const LIMITS = {
   maxGoalProofMinutes: 120,
   /** The most smaller goals one proof may assume: as many as a goal may have. */
   maxGoalProofAssumes: 12,
+  /** The most Lean files of file sets one proof may use. */
+  maxGoalProofUses: 12,
   maxNoteBody: 2000,
   maxNoteRefs: 10,
   /** What a file set says about its files, in characters. */

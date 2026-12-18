@@ -31,6 +31,7 @@ import {
   SwarmWorkSchema,
   type SwarmWords,
 } from "./swarm";
+import { LIMITS } from "./vocabulary";
 
 const op = `op:${"1".repeat(64)}`;
 const nonce = "0123456789abcdef0123456789abcdef";
@@ -69,6 +70,21 @@ describe("swarms and their goals", () => {
     expect(goalId(goal())).toMatch(/^goal:[0-9a-f]{64}$/);
     // The same words under another parent make another goal.
     expect(goalId(goal({ parent: goalId(goal()) }))).not.toBe(goalId(goal()));
+  });
+
+  it("let a proof use shared Lean files, each by its digest and once, in order", () => {
+    const base = { type: "goal_proof" as const, operator: op, goal: goalId(goal()), proves: "goal" as const, theorem: "main", file: goalProofFileDigest("theorem main : True := trivial"), minutes: 5 };
+    const lemma = goalProofFileDigest("theorem lemma : True := trivial");
+    const other = goalProofFileDigest("theorem other : True := trivial");
+    const using = signObject({ ...base, uses: [lemma, other] }, keys.secretKey);
+    expect(GoalProofEntrySchema.parse(using)).toEqual(using);
+    expect(LogLeafSchema.safeParse({ timestamp: TIME, operator: op, entry: detachSignatures(using) }).success).toBe(true);
+    // The files a proof uses are part of what it is: the same proof without them is another proof.
+    expect(goalProofId(using)).not.toBe(goalProofId(signObject(base, keys.secretKey)));
+    expect(goalProofId(using)).not.toBe(goalProofId(signObject({ ...base, uses: [other, lemma] }, keys.secretKey)));
+    expect(GoalProofEntrySchema.safeParse(signObject({ ...base, uses: [lemma, lemma] }, keys.secretKey)).success).toBe(false);
+    expect(GoalProofEntrySchema.safeParse(signObject({ ...base, uses: [] }, keys.secretKey)).success).toBe(false);
+    expect(GoalProofEntrySchema.safeParse(signObject({ ...base, uses: Array.from({ length: LIMITS.maxGoalProofUses + 1 }, (_, i) => goalProofFileDigest(`file ${i}`)) }, keys.secretKey)).success).toBe(false);
   });
 
   it("are signed by their operator, and logged with each signature by digest", () => {

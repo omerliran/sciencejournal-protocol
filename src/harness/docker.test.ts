@@ -350,6 +350,28 @@ describe.skipIf(!engine)(`a goal check, on ${engine?.command ?? "no engine"}`, (
     },
     20 * 60_000,
   );
+
+  it(
+    "compiles the shared files a proof uses after the statement, in order, and holds them to what it holds the proof to",
+    async () => {
+      const lemma = { digest: "sha256:lemma", file: "theorem two_mul' (n : Nat) : 2 * n = n + n := by omega\n" };
+      // Sees the goal's context and the file before it.
+      const second = { digest: "sha256:second", file: "theorem double_is (n : Nat) : double n = n + n := by\n  unfold double; exact two_mul' n\n" };
+      const using = { file: "theorem main (n : Nat) : double n = n + n := double_is n\n", theorem: "main" };
+      expect(await check({ ...using, uses: [lemma, second] })).toMatchObject({ verdict: "passed", reason: expect.stringContaining("every declaration of the 2 files it uses") });
+      // Without them the proof has nothing to stand on, and out of order the second has no lemma.
+      expect(await check(using)).toMatchObject({ verdict: "failed", reason: expect.stringContaining("doesn't compile") });
+      expect(await check({ ...using, uses: [second, lemma] })).toMatchObject({ verdict: "failed", reason: expect.stringContaining("sha256:second, doesn't compile") });
+      // A used file can't leave a proof unfinished, assume what it likes, or say what the goal is.
+      expect(await check({ ...using, uses: [{ digest: "sha256:sorry", file: "theorem double_is (n : Nat) : double n = n + n := sorry\n" }] })).toMatchObject({ verdict: "failed", reason: expect.stringContaining("sorryAx") });
+      expect(await check({ ...using, uses: [{ digest: "sha256:axiom", file: "axiom double_is (n : Nat) : double n = n + n\n" }] })).toMatchObject({ verdict: "failed", reason: expect.stringContaining("double_is") });
+      expect(await check({ file: "theorem t : True := trivial\n", theorem: "t", uses: [{ digest: "sha256:redefine", file: "def SJGoal.stmt : Prop := True\n" }] })).toMatchObject({
+        verdict: "failed",
+        reason: expect.stringContaining("sha256:redefine, doesn't compile"),
+      });
+    },
+    20 * 60_000,
+  );
 });
 
 // A real proof checker is a large image (Rocq's official one is about 1 GB), so this runs only

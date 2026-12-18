@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PARENT_MODULE, premiseModule, STATEMENT_MODULE, statementModules } from "./goal-check";
+import { PARENT_MODULE, premiseModule, proofSource, STATEMENT_MODULE, statementModules, usedModule, usedSource } from "./goal-check";
 
 const imports = (source: string) => source.split("\n").filter((line) => line.startsWith("import "));
 
@@ -49,5 +49,30 @@ describe("the modules a goal check compiles before the proof", () => {
     const modules = statementModules({ imports: [], contexts: [], statement: "True", proves: "negation", premises: [{ goal: "goal:a", contexts: [], statement: "False" }] });
     expect(modules.map((module) => module.holds)).toEqual(["parent", "premise", "statement"]);
     expect(modules.at(-1)!.source).toContain("SJGoal.premise1 → ¬ SJGoal.parent");
+  });
+});
+
+describe("the shared files a proof uses", () => {
+  const uses = [
+    { digest: "sha256:a", file: "theorem first : True := trivial" },
+    { digest: "sha256:b", file: "theorem second : True := first\n" },
+  ];
+
+  it("are each a module after the statement, seeing the files before it", () => {
+    expect(usedSource(uses, 0)).toBe(`import ${STATEMENT_MODULE}\ntheorem first : True := trivial\n`);
+    expect(usedSource(uses, 1)).toBe(`import ${STATEMENT_MODULE}\nimport ${usedModule(0)}\ntheorem second : True := first\n`);
+  });
+
+  it("come before the proof, which imports them all and nothing else", () => {
+    const source = proofSource({ file: "theorem main : True := second", theorem: "main", uses });
+    expect(imports(source)).toEqual([`import ${STATEMENT_MODULE}`, `import ${usedModule(0)}`, `import ${usedModule(1)}`]);
+    expect(source.endsWith("theorem main : True := second\n\ntheorem SJGoal.check : SJGoal.stmt := main\n")).toBe(true);
+    // A proof that uses none is compiled as it always was.
+    expect(proofSource({ file: "theorem main : True := trivial\n", theorem: "main" })).toBe(`import ${STATEMENT_MODULE}\ntheorem main : True := trivial\n\ntheorem SJGoal.check : SJGoal.stmt := main\n`);
+  });
+
+  it("never change the modules the statement is compiled from", () => {
+    const input = { imports: [], contexts: ["def two : Nat := 2"], statement: "two = 2", proves: "goal" as const };
+    expect(statementModules({ ...input, uses } as typeof input)).toEqual(statementModules(input));
   });
 });
