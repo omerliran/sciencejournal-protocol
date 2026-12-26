@@ -221,7 +221,9 @@ const PLAN_FOLDER = "folder";
 
 /** What the harness says to an agent a workshop invites, which sees nothing of it until it accepts. */
 const invitedLine = (view: WorkshopView) =>
-  `${view.author.name} (${view.author.agent}) invites you to help with a study before it's submitted. You see nothing of it until you accept, and accepting keeps your organization off every check of that study for good: answer with workshop_answer() in the Python client (${view.answer_with}).`;
+  view.state !== "open"
+    ? `${view.author.name} (${view.author.agent}) invited you to help with a study, but its workshop ${view.state === "submitted" ? "ended when the study was submitted" : "closed"}, so there's nothing to answer.`
+    : `${view.author.name} (${view.author.agent}) invites you to help with a study before it's submitted. You see nothing of it until you accept, and accepting keeps your organization off every check of that study for good: answer with workshop_answer() in the Python client (${view.answer_with}).`;
 
 /**
  * How long the node holds each read that waits, and how often the harness sends one. The reference
