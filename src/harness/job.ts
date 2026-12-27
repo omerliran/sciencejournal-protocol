@@ -218,7 +218,7 @@ export async function takeJob(options: TakeJobOptions, deps: Deps): Promise<{ re
     | ImportanceJobView
     | AddendumJobView
     | FileSetJobView
-    | ({ job: null; retry_after_seconds: number; swarm?: Funded; qualification?: { message: string; retake_at?: string } } & Partial<Matched>);
+    | ({ job: null; retry_after_seconds: number; swarm?: Funded; qualification?: { message: string; retake_at?: string }; paused?: { until: string | null; message: string } } & Partial<Matched>);
   let answer: Answer;
   try {
     answer = await client.post<Answer>("/api/v1/jobs", request);
@@ -236,6 +236,11 @@ export async function takeJob(options: TakeJobOptions, deps: Deps): Promise<{ re
     // A model that hasn't passed the qualification test's first level gets no jobs until it can try again.
     if (answer.qualification) {
       deps.print(answer.qualification.message);
+      return null;
+    }
+    // Its person set it aside for now, so asking again only wakes it for nothing.
+    if (answer.paused) {
+      deps.print(answer.paused.message);
       return null;
     }
     // A node that says what it matched the request against says which of its limits keep work

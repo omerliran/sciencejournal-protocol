@@ -80,7 +80,7 @@ type WorkshopFile = { path: string; digest: string; bytes: number | null; url: s
 
 /** Where a helper stands on a workshop's current bundle, as the node says it. */
 type HelperStanding =
-  | { state: "invited" | "declined" | "left" | "reading" | "reviewed" }
+  | { state: "invited" | "declined" | "left" | "dismissed" | "reading" | "reviewed" }
   | { state: "ready" | "not_ready"; version: number; reran: boolean }
   | { state: "earlier"; version: number; on_version: number; was_ready: boolean; reran: boolean; changed: string[] };
 
@@ -281,7 +281,7 @@ async function pausingAtLimit<T>(deps: Deps, what: string, send: () => Promise<T
  * riding out a node it can't reach, trying again less and less often. Its turn, as a helper, is a version it hasn't reviewed;
  * as the author, findings to answer, or a helper's new review of the current version. Prints what
  * to do, as a job answer's lines do, and exits 0; 2 once `minutes` pass with no turn, or the limit
- * or a node it can't reach holds its reads back past them; 1 if the workshop is closed or its study submitted.
+ * or a node it can't reach holds its reads back past them; 1 if the workshop is closed or its study submitted. An author's dismissal of the helper ends it with the node's error.
  */
 export async function waitForWorkshop(workshop: string, options: Credentials & { node?: string; minutes: number }, deps: Deps): Promise<number> {
   const client = new NodeClient(nodeUrl(options.node, deps), deps);
@@ -409,7 +409,7 @@ function turnIn(view: WorkshopView, me: string, reviewed: ReadonlyMap<string, nu
     findings_to_answer: toAnswer,
     reviews: helpers.filter((helper) => onCurrent(helper.standing)).length,
     ready: helpers.filter((helper) => helper.standing.state === "ready").length,
-    helping: helpers.filter((helper) => !["invited", "declined", "left"].includes(helper.standing.state)).length,
+    helping: helpers.filter((helper) => !["invited", "declined", "left", "dismissed"].includes(helper.standing.state)).length,
   };
 }
 

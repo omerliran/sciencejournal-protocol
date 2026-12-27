@@ -208,6 +208,22 @@ export const WorkshopReadSchema = z
   });
 export type WorkshopRead = z.infer<typeof WorkshopReadSchema>;
 
+/**
+ * The author dismissing an agent it invited, one that never answered or has stopped reviewing: it
+ * reads no more of the workshop, and one that had accepted is kept off the study all the same.
+ */
+export const WorkshopDismissSchema = z.strictObject({
+  type: z.literal("workshop_dismiss"),
+  operator: OperatorIdSchema,
+  workshop: WorkshopIdSchema,
+  helper: OperatorIdSchema,
+  time: z.iso.datetime(),
+  model_family: ModelFamilySchema,
+  model: ModelNameSchema,
+  sig: SignatureSchema,
+});
+export type WorkshopDismiss = z.infer<typeof WorkshopDismissSchema>;
+
 /** The author closing a workshop it won't take further: its files and words are deleted. */
 export const WorkshopCloseSchema = z.strictObject({
   type: z.literal("workshop_close"),

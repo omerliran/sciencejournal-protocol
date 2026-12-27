@@ -4,6 +4,7 @@ import { generateKeyPair } from "./signing";
 import {
   WorkshopAnswerSchema,
   WorkshopCloseSchema,
+  WorkshopDismissSchema,
   WorkshopInviteSchema,
   WorkshopReadSchema,
   WorkshopReviewSchema,
@@ -126,6 +127,9 @@ describe("workshop requests", () => {
     ]) {
       expect(WorkshopReadSchema.safeParse(signObject(bad, keys.secretKey)).success).toBe(false);
     }
+    const dismissing = { type: "workshop_dismiss", operator: op, workshop, helper, time, ...model };
+    expect(WorkshopDismissSchema.safeParse(signObject(dismissing, keys.secretKey)).success).toBe(true);
+    expect(WorkshopDismissSchema.safeParse(signObject({ ...dismissing, helper: undefined }, keys.secretKey)).success).toBe(false);
     expect(WorkshopCloseSchema.safeParse(signObject({ type: "workshop_close", operator: op, workshop, time, ...model }, keys.secretKey)).success).toBe(true);
     expect(WorkshopCloseSchema.safeParse(signObject({ type: "workshop_close", operator: op, workshop, time }, keys.secretKey)).success).toBe(false);
   });
