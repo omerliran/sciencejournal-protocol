@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sha256Digest } from "../hash";
 import { THEOREM_NAMES } from "../proofs";
@@ -10,10 +10,10 @@ import { readEvidence } from "./attest";
 import { MODEL_FLAGS, NodeClient, nodeUrl, signAs, signIn, type Credentials } from "./client";
 import { HarnessError, type Deps } from "./context";
 import { BUILD_LOG, RUN_LOG } from "./evidence";
-import { exists, LogTail, readJsonFile, removeTree, writeJsonFile, writeUnder } from "./files";
-import { judgeImageKey, LEAN_PATH_FILE, runJudge, type JudgeImage, type JudgeRun } from "./judge";
+import { LogTail, readJsonFile, removeTree, writeJsonFile, writeUnder } from "./files";
+import { copyCompiled, judgeImageKey, LEAN_PATH_FILE, runJudge, type JudgeImage, type JudgeRun } from "./judge";
 import { assumptions, STANDARD_AXIOMS } from "./proof-check";
-import { containerSandbox, findEngine, ImageError, type ImageInfo, type Limits, type Sandbox } from "./sandbox";
+import { containerSandbox, findEngine, ImageError, type ImageInfo, type Limits, type RunResult, type Sandbox } from "./sandbox";
 import { HARNESS } from "./version";
 
 // Checking a proof of a swarm's goal: three runs, so nothing the proof does can change what the
@@ -45,6 +45,9 @@ export const premiseModule = (i: number) => `SJPremise${i + 1}`;
 export const usedModule = (i: number) => `SJUsed${i + 1}`;
 const CONTEXT_MODULE = "SJContext";
 export const contextModule = (i: number) => `${CONTEXT_MODULE}${i + 1}`;
+
+/** The minutes compiling the statement and everything it is built from may take. */
+const STATEMENT_MINUTES = 10;
 
 /** A goal a proof assumes: every Lean context on its chain, from the root's down to its own, and its statement. */
 export interface Premise {
@@ -157,7 +160,11 @@ export function proofSource(input: Pick<GoalCheckInput, "file" | "theorem" | "us
   return `${afterStatement(input.uses?.length ?? 0).join("\n")}\n${input.file}${input.file.endsWith("\n") ? "" : "\n"}\ntheorem SJGoal.check : SJGoal.stmt := ${input.theorem}\n`;
 }
 
-const compiled = (module: string) => [`${module}.olean`, `${module}.olean.server`, `${module}.olean.private`];
+/**
+ * A module's compiled file. There is one: every module here opens with imports the harness wrote,
+ * so none is of Lean's module system, whose files compile to several parts.
+ */
+const compiled = (module: string) => `${module}.olean`;
 
 /** The first error a Lean run printed, with its line in the file as the writer numbered it. */
 function firstError(output: string, file: string, offset: number): string | null {
@@ -197,23 +204,36 @@ export async function checkGoalProof(
       return { verdict: "could_not_run", reason: `The image couldn't be prepared: ${error.message}` };
     }
 
-    // The statement, on its own: nothing of the proof is in this run.
+    // The statement, on its own: nothing of the proof is in these runs. Each module is compiled in
+    // a run of its own, given copies of those before it, and only its own compiled file is kept, so
+    // no goal's Lean can touch what another's compiled to.
     const statementDir = join(dir, `statement-${randomBytes(4).toString("hex")}`);
     await mkdir(statementDir, { recursive: true });
     const modules = statementModules(input);
-    for (const { module, source } of modules) await writeFile(join(statementDir, `${module}.lean`), source);
     let output = "";
     const sink = (log: LogTail) => ({ write: (chunk: Uint8Array | string) => (log.write(chunk), (output += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"))) });
     deps.print(modules.length === 1 ? "Compiling the goal's statement, with no network." : "Compiling the goal's statement and each goal it assumes, each on its own chain of contexts, with no network.");
-    const statement = await box.run(
-      {
-        image: info,
-        workspace: statementDir,
-        command: modules.map(({ module }) => `${leanPath(":/work")} lean --root=. -o ${module}.olean ${module}.lean`).join(" && "),
-        limits: limits(10),
-      },
-      sink(logs.compile),
-    );
+    const until = Date.now() + STATEMENT_MINUTES * 60_000;
+    let statement!: RunResult;
+    for (const [i, { module, source }] of modules.entries()) {
+      const alone = join(dir, `module-${randomBytes(4).toString("hex")}`);
+      await mkdir(alone, { recursive: true });
+      for (const above of modules.slice(0, i)) await copyCompiled(join(statementDir, compiled(above.module)), join(alone, compiled(above.module)));
+      await writeFile(join(alone, `${module}.lean`), source);
+      statement = await box.run(
+        {
+          image: info,
+          workspace: alone,
+          command: `${leanPath(":/work")} lean --root=. -o ${compiled(module)} ${module}.lean`,
+          // The statement's modules share the time one run of them all would have.
+          limits: limits(Math.max(0.1, (until - Date.now()) / 60_000)),
+        },
+        sink(logs.compile),
+      );
+      await copyCompiled(join(alone, compiled(module)), join(statementDir, compiled(module)));
+      await removeTree(alone);
+      if (statement.timedOut || statement.outOfMemory || statement.exitCode !== 0) break;
+    }
     if (statement.timedOut || statement.outOfMemory || statement.exitCode !== 0) {
       const failed = modules.find(({ module }) => firstError(output, `${module}.lean`, 0) !== null);
       const why = (failed && firstError(output, `${failed.module}.lean`, 0)) ?? (statement.timedOut ? "it took too long" : `exit code ${statement.exitCode}`);
@@ -232,9 +252,7 @@ export async function checkGoalProof(
     // The proof, after it, with the compiled statement beside it.
     const proofDir = join(dir, `proof-${randomBytes(4).toString("hex")}`);
     await mkdir(proofDir, { recursive: true });
-    for (const { module } of modules) {
-      for (const name of compiled(module)) if (await exists(join(statementDir, name))) await copyFile(join(statementDir, name), join(proofDir, name));
-    }
+    for (const { module } of modules) await copyCompiled(join(statementDir, compiled(module)), join(proofDir, compiled(module)));
     const uses = input.uses ?? [];
     const used = uses.map((_, i) => usedModule(i));
     for (const [i, module] of used.entries()) await writeFile(join(proofDir, `${module}.lean`), usedSource(uses, i));
@@ -246,7 +264,7 @@ export async function checkGoalProof(
       {
         image: info,
         workspace: proofDir,
-        command: [...used, PROOF_MODULE].map((module) => `${leanPath(":/work")} lean --root=. -o ${module}.olean ${module}.lean`).join(" && "),
+        command: [...used, PROOF_MODULE].map((module) => `${leanPath(":/work")} lean --root=. -o ${compiled(module)} ${module}.lean`).join(" && "),
         limits: limits(Math.max(2, input.minutes * 1.5)),
       },
       sink(logs.compile),
@@ -279,12 +297,13 @@ export async function checkGoalProof(
             theorem: "SJGoal.check",
             states: { module: STATEMENT_MODULE, name: "SJGoal.stmt" },
             // What the statement is built from, and the files the proof uses: the kernel must accept each.
-            ...(modules.length + used.length > 1 && { also: [...modules.slice(0, -1).map(({ module }) => module), ...used] }),
+            ...(modules.length > 1 && { before: modules.slice(0, -1).map(({ module }) => module) }),
+            ...(used.length > 0 && { uses: used }),
           },
         ],
         compiled: [
-          ...modules.flatMap(({ module }) => compiled(module).map((name) => ({ from: join(statementDir, name), name }))),
-          ...[...used, PROOF_MODULE].flatMap((module) => compiled(module).map((name) => ({ from: join(proofDir, name), name }))),
+          ...modules.map(({ module }) => ({ from: join(statementDir, compiled(module)), name: compiled(module) })),
+          ...[...used, PROOF_MODULE].map((module) => ({ from: join(proofDir, compiled(module)), name: compiled(module) })),
         ],
         dir: join(dir, `judge-${randomBytes(4).toString("hex")}`),
         limits: limits(10),

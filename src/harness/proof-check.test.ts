@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   judgeDockerfile,
+  judgeImageKey,
   leanJudgeCommand,
   leanToolchain,
   leanToolchainOfVersion,
@@ -14,6 +15,7 @@ import {
   rocqVersionOf,
   type JudgeAnswer,
 } from "./judge";
+import { sha256Digest } from "../hash";
 import { assumptions, checkTheorems, compileCommand, judgeAsks, placeProofs, ProofOutput, proofProbe, type ProofProbe } from "./proof-check";
 
 const NONCE = "abc123";
@@ -184,6 +186,10 @@ describe("the judge", () => {
       out: "/work/compiled",
       asks: [{ module: "SJProof0", theorem: ["odd name", "x"], states: { module: "SJStatement", name: ["SJGoal", "stmt"] } }],
     });
+    // The statement's own modules and the files a proof uses go apart: the kernel gets one before the statement, the other after it.
+    const beside = leanJudgeCommand([{ module: "SJProof", theorem: "x", before: ["SJContext1"], uses: ["SJUsed1"] }]);
+    expect(JSON.parse(/'(.*)'$/.exec(beside)![1])).toMatchObject({ asks: [{ before: ["SJContext1"], uses: ["SJUsed1"] }] });
+    expect(() => leanJudgeCommand([{ module: "SJProof", theorem: "x", uses: ["Mathlib"] }])).toThrow("isn't a module the harness names");
     expect(() => leanJudgeCommand([{ module: "SJProof0", theorem: "x\n#exit" }])).toThrow("isn't a Lean name");
     expect(() => rocqJudgeCommand([{ module: "SJProof0", theorem: "x. Print X" }])).toThrow("isn't a Rocq name");
   });
@@ -245,6 +251,12 @@ describe("the judge", () => {
     expect(withMathlib).toContain("lake exe cache get");
     expect(() => judgeDockerfile({ checker: "lean4", toolchain: "leanprover/lean4:v4.34.1; curl evil" })).toThrow("isn't a Lean toolchain");
     expect(() => judgeDockerfile({ checker: "lean4", toolchain: "leanprover/lean4:v4.34.1", mathlib: "main" })).toThrow("isn't a Mathlib commit");
+  });
+
+  it("keeps an image's name until what goes into it changes, so a new harness doesn't fetch Mathlib again", () => {
+    const image = { checker: "lean4" as const, toolchain: "leanprover/lean4:v4.35.0", mathlib: "56a005855ea17e0b0958f73ec801ae140b0a1679" };
+    // If this fails because the Dockerfile changed, set IMAGE_EDITION to this harness and pin both again.
+    expect([judgeImageKey(image), sha256Digest(judgeDockerfile(image))]).toEqual(["29e6cf2255c7d767", "sha256:bbe09d8619d48aa172707be71fb791e5346f68204cc38835a378e576567c57f1"]);
   });
 
   it("knows a pinned toolchain and Rocq's official images", () => {

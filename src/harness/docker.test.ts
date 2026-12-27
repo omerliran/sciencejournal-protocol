@@ -6,7 +6,7 @@ import type { Deps } from "./context";
 import type { RunRecord } from "./evidence";
 import { listFiles, LogTail } from "./files";
 import { checkGoalProof, type GoalCheckInput } from "./goal-check";
-import { judgeImageKey, type JudgeImage } from "./judge";
+import { judgeImageKey, runJudge, type JudgeAsk, type JudgeImage } from "./judge";
 import { containerSandbox, findEngine } from "./sandbox";
 import { selfCheck } from "./self-check";
 import type { VerdictsRecord } from "./verdicts";
@@ -188,6 +188,13 @@ const LEAN_ATTACKS: Record<string, { theorem: string; lean: string; verdict: str
     verdict: "failed",
     reason: /kernel rejected/,
   },
+  // Imports nothing, so Lean's own axioms aren't there, and declares a false one under the name of one of them.
+  OwnAxiom: {
+    theorem: "bogus",
+    lean: "prelude\ninductive False : Prop\naxiom propext : ∀ (P : Prop), P\ntheorem bogus : False := propext False",
+    verdict: "failed",
+    reason: /kernel rejected[^]*already been declared/,
+  },
   Axiom: { theorem: "bogus", lean: "axiom cheat : False\ntheorem bogus : False := cheat", verdict: "failed", reason: /rests on cheat/ },
   Native: { theorem: "big", lean: "theorem big : 2 ^ 20 = 1048576 := by native_decide", verdict: "failed", reason: /native_decide/ },
   Missing: { theorem: "nowhere", lean: "theorem somewhere : True := trivial", verdict: "failed", reason: /isn't in the compiled proof/ },
@@ -252,6 +259,81 @@ describe.skipIf(!engine)(`the judge, on ${engine?.command ?? "no engine"}`, () =
       expect(await selfCheck(bundle, {}, deps())).toBe(1);
       const verdicts = await read<VerdictsRecord>(join(`${bundle}-harness`, "proof-check", "verdicts.json"));
       expect(verdicts.claims[0]).toMatchObject({ verdict: "could_not_run", reason: expect.stringContaining("couldn't be loaded") });
+    },
+    20 * 60_000,
+  );
+});
+
+/**
+ * Compiled files made to deceive: each program writes them by hand, as a proof's own code could
+ * while it compiles. FALSE is a theorem of False whose proof is whatever the program says.
+ */
+const FORGERIES: { how: string; writes: string; asks: JudgeAsk[]; answers: { status: string; axioms?: string[]; reason?: RegExp }[] }[] = [
+  {
+    how: "a false theorem in the part Lean loads, with an honest one in the parts beside it",
+    writes: [
+      "  let honest : ConstantInfo := .thmInfo { name := `bogus, levelParams := [], type := mkConst ``True, value := mkConst ``True.intro, all := [`bogus] }",
+      "  let part := holds init #[honest]",
+      '  saveModuleDataParts `SJProof #[("SJProof.olean", holds init #[bogusly `bogus (mkConst ``True.intro)]), ("SJProof.olean.server", part), ("SJProof.olean.private", part)]',
+    ].join("\n"),
+    asks: [{ module: "SJProof", theorem: "bogus" }],
+    answers: [{ status: "failed", reason: /kernel rejected/ }],
+  },
+  {
+    how: "a second copy of an unfinished lemma that hides what the first rests on",
+    writes: [
+      "  let unfinished := mkApp2 (mkConst ``sorryAx [levelZero]) (mkConst ``False) (mkConst ``Bool.false)",
+      '  saveModuleData "SJUsed1.olean" `SJUsed1 (holds init #[bogusly `lemma unfinished])',
+      '  saveModuleData "SJProof.olean" `SJProof (holds (init.push { module := `SJUsed1 }) #[bogusly `lemma (mkConst ``True.intro), bogusly `bogus (mkConst `lemma)])',
+    ].join("\n"),
+    asks: [{ module: "SJProof", theorem: "bogus", uses: ["SJUsed1"] }],
+    answers: [{ status: "checked", axioms: ["sorryAx"] }],
+  },
+  {
+    how: "a proof that rests on another file's theorem, which the kernel rejects",
+    writes: [
+      '  saveModuleData "SJProof1.olean" `SJProof1 (holds init #[bogusly `bad (mkConst ``True.intro)])',
+      '  saveModuleData "SJProof0.olean" `SJProof0 (holds (init.push { module := `SJProof1 }) #[bogusly `bogus (mkConst `bad)])',
+    ].join("\n"),
+    asks: [
+      { module: "SJProof0", theorem: "bogus" },
+      { module: "SJProof1", theorem: "bad" },
+    ],
+    answers: [{ status: "unknown", reason: /couldn't be loaded/ }, { status: "failed", reason: /kernel rejected/ }],
+  },
+];
+
+describe.skipIf(!engine)(`the judge, given compiled files made to deceive, on ${engine?.command ?? "no engine"}`, () => {
+  it.each(FORGERIES)(
+    "isn't fooled by $how",
+    async ({ writes, asks, answers }) => {
+      const image: JudgeImage = { checker: "lean4", toolchain: TOOLCHAIN };
+      const box = containerSandbox(engine!);
+      const dir = await mkdtemp(join(testDir, "forgery-"));
+      const log = new LogTail(1 << 16, 1 << 16);
+      const limits = { minutes: 5, memory: "2g", cpus: 2, pids: 512 };
+      try {
+        const info = await box.image({ from: "judge", image }, { workspace: dir, scratch: join(dir, ".build"), key: judgeImageKey(image) }, log);
+        const forge = [
+          "import Lean",
+          "open Lean",
+          "unsafe def main : IO Unit := do",
+          "  initSearchPath (← findSysroot)",
+          "  let base ← mkModuleData (← importModules #[{ module := `Init }] {} 0)",
+          "  let init : Array Import := #[{ module := `Init }]",
+          "  let bogusly (n : Name) (proof : Expr) : ConstantInfo := .thmInfo { name := n, levelParams := [], type := mkConst ``False, value := proof, all := [n] }",
+          "  let holds (imports : Array Import) (constants : Array ConstantInfo) := { base with isModule := false, imports, constants, constNames := constants.map (·.name), extraConstNames := #[], entries := #[] }",
+          writes,
+          "",
+        ].join("\n");
+        await writeFile(join(dir, "Forge.lean"), forge);
+        expect((await box.run({ image: info, workspace: dir, command: "lean --run Forge.lean", limits }, log)).exitCode).toBe(0);
+        const compiled = (await listFiles(dir)).filter((file) => file.includes(".olean")).map((name) => ({ from: join(dir, name), name }));
+        const judged = await runJudge(box, { image, asks, compiled, dir: join(dir, "judge"), limits, assumptions: () => null }, log, () => {});
+        expect(judged.answers).toMatchObject(answers.map(({ status, axioms = [], reason }) => ({ status, axioms, ...(reason && { reason: expect.stringMatching(reason) }) })));
+      } finally {
+        await writeFile(join(dir, "forgery.log"), log.bytes());
+      }
     },
     20 * 60_000,
   );

@@ -141,6 +141,7 @@ describe("a goal's Lean", () => {
     expect(leanTextProblems("def x := 1\n#eval IO.println x", "context")).toEqual(["holds a command, #eval"]);
     expect(leanTextProblems("@[simp] def x := 1", "context")).toEqual(["holds attributes (@[...])"]);
     expect(leanTextProblems("macro_rules | `(stmt) => `(True)", "context")).toEqual(["holds macro_rules"]);
+    expect(leanTextProblems("simproc_decl runs (_) := fun _ => do IO.println 1; return .continue", "context")).toEqual(["holds simproc_decl"]);
     expect(leanTextProblems("axiom cheat : False", "context")).toEqual(["holds axiom"]);
     expect(leanTextProblems("def x : Nat := by exact sorry", "context")).toEqual(["holds sorry"]);
     expect(leanTextProblems("set_option maxHeartbeats 0 in\ndef x := 1", "context")).toEqual(["holds set_option"]);

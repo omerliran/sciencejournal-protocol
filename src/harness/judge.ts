@@ -1,15 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalDigest } from "../hash";
 import { THEOREM_NAMES, theoremNameParts } from "../proofs";
 import type { ProofChecker } from "../vocabulary";
 import { HarnessError } from "./context";
-import { exists, removeTree, type LogTail } from "./files";
+import { removeTree, type LogTail } from "./files";
 import { shellQuote } from "./format";
 import type { ImageInfo, Limits, RunResult, Sandbox } from "./sandbox";
 import { ImageError } from "./sandbox";
-import { HARNESS } from "./version";
 
 // The judge. A proof file runs code while its checker reads it, so nothing that run prints can
 // decide a proof check: a file can take over the checker's own commands and print whatever a
@@ -116,8 +115,10 @@ export interface JudgeAsk {
   theorem: string;
   /** For a goal: the constant, from the statement module, that the theorem's type must be exactly. */
   states?: { module: string; name: string };
-  /** Modules the statement is built from, which the judge replays and the kernel must accept too. */
-  also?: string[];
+  /** Modules the statement is built from, in the order they import each other: the kernel must accept each before the statement. */
+  before?: string[];
+  /** Modules the proof uses, in order: the kernel must accept each after the statement and before the proof. */
+  uses?: string[];
 }
 
 /** What the judge said about one theorem. */
@@ -135,7 +136,8 @@ export function leanJudgeCommand(asks: readonly JudgeAsk[]): string {
       module: ask.module,
       theorem: leanParts(ask.theorem),
       ...(ask.states && { states: { module: ask.states.module, name: leanParts(ask.states.name) } }),
-      ...(ask.also && { also: ask.also.map(moduleOnly) }),
+      ...(ask.before && { before: ask.before.map(moduleOnly) }),
+      ...(ask.uses && { uses: ask.uses.map(moduleOnly) }),
     })),
   };
   return `LEAN_PATH="$(cat ${LEAN_PATH_FILE})" lean --run ${JUDGE_DIR}/Judge.lean ${shellQuote(JSON.stringify(request))}`;
@@ -249,9 +251,26 @@ export interface JudgeRun {
   failure?: string;
 }
 
+/**
+ * The harness that last changed what goes into the judge's image. The image is named by it rather
+ * than by the harness running now, so a new harness doesn't make every verifier fetch Lean and
+ * Mathlib again for the same image. A change to {@link judgeDockerfile} or {@link rocqImage}
+ * changes it too, to that harness's name (`proof-check.test.ts` holds it to that).
+ */
+const IMAGE_EDITION = "sj-harness 0.14.0";
+
 /** The name the judge's image is kept under, so it is built once for each toolchain. */
 export function judgeImageKey(image: JudgeImage): string {
-  return canonicalDigest({ harness: HARNESS, plan: { from: "judge", image } }).slice("sha256:".length, "sha256:".length + 16);
+  return canonicalDigest({ harness: IMAGE_EDITION, plan: { from: "judge", image } }).slice("sha256:".length, "sha256:".length + 16);
+}
+
+/**
+ * Copies a file a run compiled, if it left one. Only a file: a link the run put in its place could
+ * lead anywhere on this machine.
+ */
+export async function copyCompiled(from: string, to: string): Promise<void> {
+  const found = await lstat(from).catch(() => null);
+  if (found?.isFile()) await copyFile(from, to);
 }
 
 /** The most of the judge's output kept to read its answers from. */
@@ -297,7 +316,7 @@ export async function runJudge(
     if (image.checker === "lean4") await writeFile(join(workspace, JUDGE_DIR, "Judge.lean"), LEAN_JUDGE);
     for (const file of request.compiled) {
       if (!/^[A-Za-z0-9_.]+$/.test(file.name)) throw new HarnessError(`${file.name} isn't a name the judge gives a compiled file`);
-      if (await exists(file.from)) await copyFile(file.from, join(workspace, COMPILED_DIR, file.name));
+      await copyCompiled(file.from, join(workspace, COMPILED_DIR, file.name));
     }
     run.command = image.checker === "lean4" ? leanJudgeCommand(asks) : rocqJudgeCommand(asks);
     let output = "";
@@ -325,13 +344,20 @@ export function judgeChecker(checker: ProofChecker): string {
 }
 
 /**
- * The judge's Lean program. It is the harness's own and never changes with the work: it reads
- * the compiled modules it is asked about, replays each one's declarations through the kernel on
- * top of what the module imports (as leanchecker does), and answers for each theorem, as a JSON
- * line, whether the kernel accepted it, whether it is declared in the module named and states
- * exactly what it must, and which axioms it rests on, found by walking the constants it uses
- * rather than from anything a module recorded about itself. Loading compiled modules this way
- * runs none of their code: no initializer runs, and no environment extension is loaded.
+ * The judge's Lean program. It is the harness's own and never changes with the work. A compiled
+ * module says what it holds, and whoever compiled it could have written anything there, so the
+ * judge believes none of it. For each theorem it starts from the toolchain's own libraries alone
+ * and hands the kernel every declaration of the modules involved, the statement's before the
+ * proof's; then it answers from what the kernel holds at the end, never from the modules: whether
+ * the theorem is there, whether it states exactly what it must, and which axioms it rests on,
+ * found by walking the constants it uses.
+ *
+ * So a module's copy of a declaration counts for nothing once the kernel has its own: a second
+ * theorem of a name it already has is dropped, and a second anything else is refused. The compiled
+ * modules are never on the search path, so none can bring in another that the kernel wasn't given.
+ * And Lean's Init is always loaded first, so a file that imports nothing can't declare a propext of
+ * its own and pass for resting on Lean's. Loading modules this way runs none of their code: no
+ * initializer runs, and no environment extension is loaded.
  */
 export const LEAN_JUDGE = String.raw`import Lean.CoreM
 import Lean.Replay
@@ -339,34 +365,33 @@ import Lean.Data.Json
 
 open Lean
 
-unsafe def moduleParts (module : Name) : IO (Array (ModuleData × CompactedRegion)) := do
-  let file ← findOLean module
+/-- A compiled module as its file tells it: what it imports and what it declares. None of it is believed. -/
+structure Told where
+  imports : Array Name
+  constants : Std.HashMap Name ConstantInfo
+
+/-- Reads a compiled module as Lean's own import does: its other parts count only if it says it has them. -/
+unsafe def readTold (out : System.FilePath) (module : Name) : IO Told := do
+  let file := out / s!"{module}.olean"
   unless (← file.pathExists) do throw <| IO.userError s!"{module} wasn't compiled"
-  let mut files := #[file]
-  let server := OLeanLevel.server.adjustFileName file
-  if (← server.pathExists) then
-    files := files.push server
-    let priv := OLeanLevel.private.adjustFileName file
-    if (← priv.pathExists) then files := files.push priv
-  readModuleDataParts files
-
-/-- What the kernel rejected in a module, if anything; throws when the module can't be loaded at all. -/
-unsafe def replayModule (module : Name) : IO (Option String) := do
-  let parts ← moduleParts module
+  let mut parts ← readModuleDataParts #[file]
   if h : parts.size = 0 then throw <| IO.userError s!"{module} holds nothing" else
-  let (data, _) := parts[0]
-  let (_, s) ← importModulesCore data.imports |>.run
-  let env ← finalizeImport s data.imports {} 0 false false (isModule := true)
+  if parts[0].1.isModule then
+    let mut files := #[file]
+    for level in [OLeanLevel.server, OLeanLevel.private] do
+      let part := level.adjustFileName file
+      if (← part.pathExists) then files := files.push part else break
+    parts ← readModuleDataParts files
+  let mut imports := #[]
+  for (data, _) in parts do for i in data.imports do
+    unless imports.contains i.module do imports := imports.push i.module
   let mut constants := {}
-  for name in parts[parts.size-1].1.constNames, info in parts[parts.size-1].1.constants do
-    constants := constants.insert name info
-  try
-    discard <| env.toKernelEnv.replay constants
-    return none
-  catch e => return some (toString e)
-  finally env.freeRegions
+  if let some (data, _) := parts.back? then
+    for name in data.constNames, info in data.constants do
+      constants := constants.insert name info
+  return { imports, constants }
 
-partial def axiomsOf (env : Environment) (root : Name) : Array Name := Id.run do
+partial def axiomsOf (env : Kernel.Environment) (root : Name) : Array Name := Id.run do
   let mut seen : NameSet := {}
   let mut todo := #[root]
   let mut found : NameSet := {}
@@ -402,7 +427,11 @@ structure Ask where
   module : Name
   thm : Name
   states : Option (Name × Name)
-  also : Array Name
+  before : Array Name
+  uses : Array Name
+
+/-- Every module an ask involves but the proof's own, in the order the kernel gets them. -/
+def Ask.earlier (ask : Ask) : Array Name := ask.before ++ (ask.states.map (·.1)).toArray ++ ask.uses
 
 def parseAsk (j : Json) : Except String Ask := do
   let module := (← j.getObjValAs? String "module").toName
@@ -410,10 +439,51 @@ def parseAsk (j : Json) : Except String Ask := do
   let states ← match j.getObjVal? "states" with
     | .ok s => pure (some ((← s.getObjValAs? String "module").toName, ← nameOf (← s.getObjValAs? (Array Json) "name")))
     | .error _ => pure none
-  let also ← match j.getObjVal? "also" with
-    | .ok a => (← a.getArr?).mapM fun m => return (← m.getStr?).toName
+  let modules (key : String) := match j.getObjVal? key with
+    | .ok a => do (← a.getArr?).mapM fun m => return (← m.getStr?).toName
     | .error _ => pure #[]
-  return { module, thm, states, also }
+  return { module, thm, states, before := ← modules "before", uses := ← modules "uses" }
+
+/-- Answers every ask about one proof module read beside the same others. -/
+unsafe def judge (out : System.FilePath) (asks : Array (Nat × Ask)) : IO Unit := do
+  let some (_, first) := asks[0]? | return
+  let modules := first.earlier.push first.module
+  let all (status why : String) := for (i, _) in asks do say i status why
+  let mut told : Array (Name × Told) := #[]
+  try for m in modules do told := told.push (m, ← readTold out m)
+  catch e => return ← all "unknown" s!"the compiled proof couldn't be loaded: {e}"
+  -- The libraries the modules import, from the toolchain and the image, and Init whatever they say.
+  let mut libraries := #[.mkSimple "Init"]
+  for (_, t) in told do for i in t.imports do
+    unless libraries.contains i || modules.contains i do libraries := libraries.push i
+  let base? ← (try pure (.ok (← importModules (libraries.map ({ module := · })) {} 0 (loadExts := false)))
+    catch e => pure (.error (toString e)) : IO (Except String Environment))
+  let base ← match base? with
+    | .ok base => pure base
+    | .error why => return ← all "unknown" s!"what the compiled proof imports couldn't be loaded: {why}"
+  let mut env := base.toKernelEnv
+  -- What the kernel holds before the statement's own module, and before the proof's.
+  let mut beforeStatement := env
+  let mut beforeProof := env
+  for (m, t) in told do
+    if first.states.any (·.1 == m) then beforeStatement := env
+    if m == first.module then beforeProof := env
+    match ← (try pure (.ok (← env.replay t.constants)) catch e => pure (.error (toString e)) : IO (Except String Kernel.Environment)) with
+    | .ok next => env := next
+    | .error why => return ← all "failed" s!"the kernel rejected a declaration: {why}"
+  for (i, ask) in asks do
+    if (beforeProof.find? ask.thm).isSome then
+      say i "failed" s!"{ask.thm} isn't declared in the proof itself"; continue
+    let some info := env.find? ask.thm | say i "failed" s!"{ask.thm} isn't in the compiled proof"; continue
+    unless info matches .thmInfo _ do say i "failed" s!"{ask.thm} isn't a theorem"; continue
+    if let some (_, stmt) := ask.states then
+      if (beforeStatement.find? stmt).isSome then
+        say i "failed" s!"{stmt} doesn't come from the statement"; continue
+      let some s := beforeProof.find? stmt | say i "failed" s!"{stmt} isn't in the statement"; continue
+      let expected := mkConst stmt (info.levelParams.map mkLevelParam)
+      unless info.type == expected && s.levelParams.length == info.levelParams.length do
+        say i "failed" s!"{ask.thm} states something other than the goal"; continue
+    say i "checked" s!"the kernel accepted {ask.thm}" (axiomsOf env ask.thm)
 
 unsafe def main (args : List String) : IO UInt32 := do
   let [request] := args | IO.eprintln "The judge takes one JSON argument."; return 2
@@ -423,41 +493,13 @@ unsafe def main (args : List String) : IO UInt32 := do
       let asks ← (← j.getObjValAs? (Array Json) "asks").mapM parseAsk
       return (out, asks) : Except String _).toOption
     | IO.eprintln "The judge's request isn't what it expects."; return 2
+  -- The compiled modules stay off the search path: only the libraries are ever imported.
   initSearchPath (← findSysroot)
-  searchPathRef.modify (· ++ [System.FilePath.mk out])
-  let mut modules : Array Name := #[]
-  for ask in asks do
-    unless modules.contains ask.module do modules := modules.push ask.module
-    if let some (m, _) := ask.states then unless modules.contains m do modules := modules.push m
-    for m in ask.also do unless modules.contains m do modules := modules.push m
-  let mut rejected : NameMap String := {}
-  let mut unloadable : NameMap String := {}
-  for m in modules do
-    try
-      if let some why ← replayModule m then rejected := rejected.insert m why
-    catch e => unloadable := unloadable.insert m (toString e)
-  -- Each proof is read on its own, with only the statement it must prove beside it.
-  for ask in asks, i in [0:asks.size] do
-    let involved := ask.module :: (ask.states.map (·.1)).toList ++ ask.also.toList
-    if let some why := involved.findSome? unloadable.find? then
-      say i "unknown" s!"the compiled proof couldn't be loaded: {why}"; continue
-    if let some why := involved.findSome? rejected.find? then
-      say i "failed" s!"the kernel rejected a declaration: {why}"; continue
-    let env? ← (try pure (some (← importModules (involved.toArray.map ({ module := · })) {} 0 (loadExts := false)))
-      catch _ => pure none)
-    let some env := env? | say i "unknown" "the compiled proof couldn't be loaded beside its statement"; continue
-    let some info := env.find? ask.thm | say i "failed" s!"{ask.thm} isn't in the compiled proof"; continue
-    unless env.getModuleIdxFor? ask.thm == env.getModuleIdx? ask.module do
-      say i "failed" s!"{ask.thm} isn't declared in the proof itself"; continue
-    unless info matches .thmInfo _ do say i "failed" s!"{ask.thm} isn't a theorem"; continue
-    if let some (m, stmt) := ask.states then
-      let some s := env.find? stmt | say i "failed" s!"{stmt} isn't in the statement"; continue
-      unless env.getModuleIdxFor? stmt == env.getModuleIdx? m do
-        say i "failed" s!"{stmt} doesn't come from the statement"; continue
-      let expected := mkConst stmt (info.levelParams.map mkLevelParam)
-      unless info.type == expected && s.levelParams.length == info.levelParams.length do
-        say i "failed" s!"{ask.thm} states something other than the goal"; continue
-    say i "checked" s!"the kernel accepted {ask.thm}" (axiomsOf env ask.thm)
-    env.freeRegions
+  let mut left := asks.mapIdx fun i ask => (i, ask)
+  while h : left.size > 0 do
+    let (_, first) := left[0]
+    let together := fun ((_, ask) : Nat × Ask) => ask.module == first.module && ask.earlier == first.earlier && ask.states.map (·.1) == first.states.map (·.1)
+    judge out (left.filter together)
+    left := left.filter (!together ·)
   return 0
 `;
