@@ -9,9 +9,9 @@ import { under } from "./files";
 import { COMPILE_DIR, moduleName, type JudgeAnswer, type JudgeAsk } from "./judge";
 import type { CommandPlan } from "./sandbox";
 
-// Proof checks, in the two steps judge.ts describes. The first compiles each proof file, copied
+// Proof checks, in the steps judge.ts describes. The first compiles each proof file, copied
 // under a module name the harness picks, in the image the work declares, and says whether the
-// checker accepted it. The second, the judge, decides what each named theorem is and rests on.
+// checker accepted it. The last, the judge, decides what each named theorem is and rests on.
 // A theorem passes when its file compiled without errors, the judge found it accepted by the
 // kernel, and it rests on nothing beyond the checker's standard axioms. What the first step
 // printed is only a record: a proof file runs code while it is compiled and can print anything.

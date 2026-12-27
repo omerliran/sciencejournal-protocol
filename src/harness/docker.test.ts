@@ -6,7 +6,8 @@ import type { Deps } from "./context";
 import type { RunRecord } from "./evidence";
 import { listFiles, LogTail } from "./files";
 import { checkGoalProof, type GoalCheckInput } from "./goal-check";
-import { judgeImageKey, runJudge, type JudgeAsk, type JudgeImage } from "./judge";
+import { judgeImageKey, leanJudgeCommand, readLeanJudge, runJudge, type JudgeAsk, type JudgeImage } from "./judge";
+import { LEAN_JUDGE } from "./lean-judge";
 import { containerSandbox, findEngine } from "./sandbox";
 import { selfCheck } from "./self-check";
 import type { VerdictsRecord } from "./verdicts";
@@ -156,8 +157,9 @@ describe.skipIf(!engine)(`the sandbox, on ${engine?.command ?? "no engine"}`, ()
 });
 
 // The judge, on Lean proofs that try to pass without being proved. Its image is the pinned
-// toolchain alone (a few hundred MB), built once on a machine and kept.
-const TOOLCHAIN = "leanprover/lean4:v4.34.1";
+// toolchain alone (a few hundred MB), built once on a machine and kept. This one ships nanoda, the
+// second kernel; SJ_TEST_LEAN names another to try, such as leanprover/lean4:v4.34.1, which doesn't.
+const TOOLCHAIN = process.env.SJ_TEST_LEAN ?? "leanprover/lean4:v4.35.0";
 const LEAN_ATTACKS: Record<string, { theorem: string; lean: string; verdict: string; reason?: RegExp }> = {
   Honest: { theorem: "Honest.add_zero", lean: "theorem Honest.add_zero (n : Nat) : n + 0 = n := rfl", verdict: "passed" },
   Sorry: { theorem: "bogus", lean: "theorem bogus : False := sorry", verdict: "failed", reason: /sorryAx/ },
@@ -239,6 +241,8 @@ describe.skipIf(!engine)(`the judge, on ${engine?.command ?? "no engine"}`, () =
       const run = await read<RunRecord>(join(outDir, "run.json"));
       expect(run.judges).toMatchObject([{ checker: "lean4", image: { plan: { from: "judge" }, reused: true }, result: { exitCode: 0 } }]);
       expect(await readFile(join(outDir, "evidence", "judge.log"), "utf8")).toContain("sj-judge ");
+      // nanoda agrees with every proof Lean's kernel passed on its own axioms, where the toolchain ships it.
+      if (!process.env.SJ_TEST_LEAN) expect(run.judges![0].second).toMatchObject({ said: "accepted" });
     },
     20 * 60_000,
   );
@@ -301,6 +305,15 @@ const FORGERIES: { how: string; writes: string; asks: JudgeAsk[]; answers: { sta
     ],
     answers: [{ status: "unknown", reason: /couldn't be loaded/ }, { status: "failed", reason: /kernel rejected/ }],
   },
+  {
+    how: "a proof that imports another file by its path, as if it were a library",
+    writes: [
+      '  saveModuleData "SJProof1.olean" `SJProof1 (holds init #[bogusly `bad (mkConst ``True.intro)])',
+      '  saveModuleData "SJProof0.olean" `SJProof0 (holds (init.push { module := .str `Init "/work/compiled/SJProof1" }) #[bogusly `bogus (mkConst `bad)])',
+    ].join("\n"),
+    asks: [{ module: "SJProof0", theorem: "bogus" }],
+    answers: [{ status: "failed", reason: /isn't a library's name/ }],
+  },
 ];
 
 describe.skipIf(!engine)(`the judge, given compiled files made to deceive, on ${engine?.command ?? "no engine"}`, () => {
@@ -334,6 +347,66 @@ describe.skipIf(!engine)(`the judge, given compiled files made to deceive, on ${
       } finally {
         await writeFile(join(dir, "forgery.log"), log.bytes());
       }
+    },
+    20 * 60_000,
+  );
+});
+
+// The judge reads text alone, and whoever compiled the files could have written any text at all.
+const HEADS = ["s 0 4:Init", "M 1", "s 0 5:False", "c 2 0", "s 0 5:bogus"];
+const TEXTS: { how: string; lines: string[]; status: string; reason: RegExp }[] = [
+  { how: "True's proof as False's", lines: [...HEADS, "s 0 4:True", "s 4 5:intro", "c 5 0", "T 3 0 0 1 1 3", "."], status: "failed", reason: /kernel rejected/ },
+  { how: "an expression it never gave", lines: [...HEADS, "T 3 0 0 9 1 3", "."], status: "unknown", reason: /not yet given/ },
+  { how: "no end", lines: HEADS, status: "unknown", reason: /ends early/ },
+  { how: "a list longer than itself", lines: [...HEADS, "T 3 99999999999999999999 0", "."], status: "unknown", reason: /longer than the text/ },
+  { how: "a variable bound to nothing", lines: [...HEADS, "b 0", "T 3 0 0 1 1 3", "."], status: "failed", reason: /kernel rejected/ },
+  { how: "a variable past what Lean can count", lines: [...HEADS, "b 1048575", "T 3 0 0 1 1 3", "."], status: "unknown", reason: /further out than Lean can hold/ },
+  { how: "a recursor of no type", lines: [...HEADS, "R 3 0 0 0 0 0 0 0 0 0 0", "."], status: "failed", reason: /kernel rejected/ },
+  { how: "an import that is a path", lines: ["s 0 4:Init", "s 1 23:/work/compiled/SJProof1", "M 2", "."], status: "failed", reason: /isn't a library's name/ },
+];
+
+describe.skipIf(!engine)(`the judge, given text and files no Lean would write, on ${engine?.command ?? "no engine"}`, () => {
+  const image: JudgeImage = { checker: "lean4", toolchain: TOOLCHAIN };
+  const limits = { minutes: 5, memory: "2g", cpus: 2, pids: 512 };
+  const prepare = async (name: string) => {
+    const dir = await mkdtemp(join(testDir, `${name}-`));
+    const log = new LogTail(1 << 16, 1 << 16);
+    const box = containerSandbox(engine!);
+    const info = await box.image({ from: "judge", image }, { workspace: dir, scratch: join(dir, ".build"), key: judgeImageKey(image) }, log);
+    return { dir, log, box, info };
+  };
+
+  it(
+    "passes nothing the kernel didn't check, whatever the text says",
+    async () => {
+      const { dir, box, info } = await prepare("texts");
+      await mkdir(join(dir, "judge"));
+      await mkdir(join(dir, "compiled"));
+      await writeFile(join(dir, "judge", "Judge.lean"), LEAN_JUDGE);
+      const asks = TEXTS.map((_, i) => ({ module: `SJProof${i}`, theorem: "bogus" }));
+      for (const [i, { lines }] of TEXTS.entries()) await writeFile(join(dir, "compiled", `SJProof${i}.txt`), `${lines.join("\n")}\n`);
+      let output = "";
+      await box.run({ image: info, workspace: dir, command: leanJudgeCommand(asks), limits }, { write: (chunk) => void (output += chunk.toString()) });
+      expect(readLeanJudge(output, asks)).toMatchObject(TEXTS.map(({ status, reason }) => ({ status, reason: expect.stringMatching(reason), axioms: [] })));
+    },
+    20 * 60_000,
+  );
+
+  it(
+    "loses only the damaged file when one breaks the Lean that reads it",
+    async () => {
+      const { dir, log, box, info } = await prepare("damaged");
+      await writeFile(join(dir, "SJProof0.lean"), "theorem fine (n : Nat) : n + 0 = n := rfl\n");
+      expect((await box.run({ image: info, workspace: dir, command: "lean --root=. -o SJProof0.olean SJProof0.lean", limits }, log)).exitCode).toBe(0);
+      // Past the header every eight bytes may be an address Lean follows, so these send it nowhere it can go.
+      const damaged = await readFile(join(dir, "SJProof0.olean"));
+      for (let at = 128; at + 8 <= damaged.length; at += 64) damaged.writeBigUInt64LE(BigInt("0x4141414141410000"), at);
+      damaged.writeBigUInt64LE(BigInt("0x4141414141410000"), damaged.length - 8);
+      await writeFile(join(dir, "SJProof1.olean"), damaged);
+      const compiled = ["SJProof0.olean", "SJProof1.olean"].map((name) => ({ from: join(dir, name), name }));
+      const asks = compiled.map(({ name }) => ({ module: name.split(".")[0], theorem: "fine" }));
+      const { answers } = await runJudge(box, { image, asks, compiled, dir: join(dir, "judge"), limits, assumptions: () => null }, log, () => {});
+      expect(answers).toMatchObject([{ status: "checked" }, { status: "unknown", reason: expect.stringContaining("SJProof1") }]);
     },
     20 * 60_000,
   );

@@ -76,7 +76,7 @@ export interface CitationView {
   authors?: string[];
   year?: number;
   /** For a goal of a swarm: what it asks, what settles it, and its swarm. */
-  goal?: { statement: string | null; needs: string; swarm: string; title: string | null };
+  goal?: { statement: string | null; needs: string; swarm: string; title: string | null; lean?: { imports: string[]; context: string | null; statement: string } };
   /** For a file set shared in a swarm, while anyone can read it: what its writer says it is, and what it lists. */
   fileset?: { description: string; goal: string; swarm: string; title: string | null; files: number; lapsed: boolean };
 }

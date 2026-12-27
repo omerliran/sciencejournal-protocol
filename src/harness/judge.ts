@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { copyFile, lstat, mkdir, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalDigest } from "../hash";
 import { THEOREM_NAMES, theoremNameParts } from "../proofs";
@@ -7,17 +7,23 @@ import type { ProofChecker } from "../vocabulary";
 import { HarnessError } from "./context";
 import { removeTree, type LogTail } from "./files";
 import { shellQuote } from "./format";
+import { LEAN_JUDGE, LEAN_TELL } from "./lean-judge";
 import type { ImageInfo, Limits, RunResult, Sandbox } from "./sandbox";
 import { ImageError } from "./sandbox";
 
 // The judge. A proof file runs code while its checker reads it, so nothing that run prints can
 // decide a proof check: a file can take over the checker's own commands and print whatever a
-// clean answer looks like. So a proof check runs in two steps. The first compiles each proof
-// file, in whatever image the work declares. The second, the judge, runs in a fresh container
-// built from nothing but the pinned checker, and is given only the compiled files. It runs none
-// of their code: it replays every declaration they hold through the checker's kernel, finds the
-// theorems it was asked about, and works out what each rests on itself. Only the judge's answer
-// is a verdict.
+// clean answer looks like. So a proof check runs in steps. The first compiles each proof file, in
+// whatever image the work declares. The last, the judge, runs in a fresh container built from
+// nothing but the pinned checker. It runs none of the work's code: it puts every declaration
+// through the checker's kernel, finds the theorems it was asked about, and works out what each
+// rests on itself. Only the judge's answer is a verdict.
+//
+// Lean maps a compiled file straight into its memory and believes its layout, so a file made to
+// corrupt Lean could take over any Lean that opens it, the judge's too. So between the two, a
+// container of its own puts each party's compiled files into plain text, and the judge is given
+// the text alone. Whatever a file does to the Lean that reads it, all that comes out is text, which
+// the judge takes as claims for the kernel to check, as it takes everything else.
 
 /** Where the first step puts each proof file's copy, and the compiled result, in the workspace. */
 export const COMPILE_DIR = ".sj-proofs";
@@ -126,10 +132,80 @@ export interface JudgeAnswer {
   status: "checked" | "failed" | "unknown";
   reason: string;
   axioms: string[];
+  /** Where the toolchain ships a second kernel, whether that accepted it too. */
+  second?: SecondOpinion;
 }
 
-/** The judge's command for Lean: its program, run by the image's own `lean`, with the compiled files last on the search path. */
-export function leanJudgeCommand(asks: readonly JudgeAsk[]): string {
+/**
+ * Runs one of the harness's own Lean programs, `<program>.lean` in the workspace's judge/, on the
+ * arguments given: compiled to native code when `native` holds in the shell, since that is ten
+ * times as fast on a large proof, and otherwise, or if it won't compile, by the interpreter. A
+ * panic stops it: Lean's own way is to go on with a made-up value.
+ */
+function leanProgram(program: string, run: (command: string) => string, native = "true"): string {
+  const built = `/tmp/${program}`;
+  return [
+    "export LEAN_ABORT_ON_PANIC=1",
+    `program="lean --run ${JUDGE_DIR}/${program}.lean"`,
+    `if ${native} && cp ${JUDGE_DIR}/${program}.lean /tmp/ && (cd /tmp && lean -c ${program}.c ${program}.lean && leanc -O2 -o ${built} ${program}.c); then program=${built}; fi`,
+    run("$program"),
+  ].join("\n");
+}
+
+/** Where the judge leaves what a second kernel checks. */
+const SECOND_DIR = "second";
+
+/**
+ * What nanoda, the independent kernel newer Lean toolchains ship, says of the theorems the judge
+ * passed: first of the known ones, then of each file, `sj-second-exit <file> <exit status>`. What it
+ * prints goes to the log behind a bar, since it holds names the work chose.
+ */
+export function secondKernelCommand(files: readonly string[], cpus: number): string {
+  const config = (file: string) =>
+    JSON.stringify({
+      export_file_path: `/work/${SECOND_DIR}/${file}.ndjson`,
+      permitted_axioms: ["propext", "Classical.choice", "Quot.sound"],
+      unpermitted_axiom_hard_error: true,
+      num_threads: Math.max(1, Math.floor(cpus)),
+      nat_extension: true,
+      string_extension: true,
+      print_success_message: true,
+    });
+  return ["known", ...files]
+    .map((file) => `printf %s ${shellQuote(config(file))} > /tmp/${file}.json; nanoda_bin /tmp/${file}.json > /tmp/${file}.log 2>&1; echo "sj-second-exit ${file} $?"; tail -c 2000 /tmp/${file}.log | sed 's/^/| /'`)
+    .join("\n");
+}
+
+/** What a second kernel made of what the first accepted. It is unfinished when it ran out of time or memory, crashed, or can't read this Lean's proofs. */
+export type SecondOpinion = "accepted" | "rejected" | "unfinished";
+
+/** Reads the second kernel's exits. One that doesn't accept what is known to be true says nothing of anything else. */
+export function readSecondKernel(output: string, files: readonly string[]): Map<string, SecondOpinion> {
+  const exits = new Map<string, number>();
+  for (const line of output.split(/\r?\n/)) {
+    const exit = /^sj-second-exit (known|\d+) (\d+)$/.exec(line);
+    if (exit) exits.set(exit[1], Number(exit[2]));
+  }
+  return new Map(
+    files.map((file) => {
+      const exit = exits.get(file);
+      // A signal ends a program at 128 or more: it crashed, or was stopped, before it could say.
+      if (exits.get("known") !== 0 || exit === undefined || exit >= 128) return [file, "unfinished"];
+      return [file, exit === 0 ? "accepted" : "rejected"];
+    }),
+  );
+}
+
+/** How large compiled files must be before the program that reads them is worth compiling itself, in kilobytes. */
+const NATIVE_KILOBYTES = 4096;
+
+/** Puts each module's compiled file into text beside it, each in a process of its own, so one that breaks its reader costs no other. */
+export function leanTellCommand(modules: readonly string[]): string {
+  return leanProgram("Tell", (program) => modules.map((module) => `${program} ${COMPILED_DIR} ${moduleOnly(module)}`).join("\n"), `[ "$(du -sk ${COMPILED_DIR} | cut -f1)" -gt ${NATIVE_KILOBYTES} ]`) + "\ntrue";
+}
+
+/** The judge's command for Lean: its program, run by the image's own toolchain, on the text of the compiled files. */
+export function leanJudgeCommand(asks: readonly JudgeAsk[], second = true): string {
   const request = {
     out: `/work/${COMPILED_DIR}`,
     asks: asks.map((ask) => ({
@@ -140,7 +216,8 @@ export function leanJudgeCommand(asks: readonly JudgeAsk[]): string {
       ...(ask.uses && { uses: ask.uses.map(moduleOnly) }),
     })),
   };
-  return `LEAN_PATH="$(cat ${LEAN_PATH_FILE})" lean --run ${JUDGE_DIR}/Judge.lean ${shellQuote(JSON.stringify(request))}`;
+  const copies = second ? `if command -v nanoda_bin >/dev/null; then mkdir -p ${SECOND_DIR} && export SJ_SECOND=${SECOND_DIR}; fi\n` : "";
+  return leanProgram("Judge", (program) => `${copies}LEAN_PATH="$(cat ${LEAN_PATH_FILE})" ${program} ${shellQuote(JSON.stringify(request))}`);
 }
 
 /** A module the harness named, of letters and digits alone, so none can stand in for a library's path. */
@@ -182,6 +259,8 @@ export function rocqJudgeCommand(asks: readonly JudgeAsk[]): string {
   ].join("\n");
 }
 
+const UNANSWERED = "the judge didn't answer; see judge.log";
+
 /**
  * Reads the Lean judge's answers, one JSON line each after `sj-judge `. The judge runs none of
  * the work's code, so what it prints is the judge's own.
@@ -199,7 +278,7 @@ export function readLeanJudge(output: string, asks: readonly JudgeAsk[]): JudgeA
       continue;
     }
   }
-  return answers.map((answer) => answer ?? { status: "unknown", reason: "the judge didn't answer; see judge.log", axioms: [] });
+  return answers.map((answer) => answer ?? { status: "unknown", reason: UNANSWERED, axioms: [] });
 }
 
 /**
@@ -247,6 +326,10 @@ export interface JudgeRun {
   command?: string;
   limits?: Limits;
   result?: RunResult;
+  /** For Lean: the runs that put the compiled files into the text the judge read. */
+  read?: { command: string; result: RunResult }[];
+  /** For Lean, where the toolchain ships a second kernel: its run on what the first accepted, and what it made of it. */
+  second?: { command?: string; result?: RunResult; said: SecondOpinion };
   /** Why the judge didn't run, or didn't finish. */
   failure?: string;
 }
@@ -273,21 +356,122 @@ export async function copyCompiled(from: string, to: string): Promise<void> {
   if (found?.isFile()) await copyFile(from, to);
 }
 
+/** Passes a run's output to the log and keeps what it wrote to stdout, where the harness's own programs answer. */
+function listen(log: LogTail) {
+  let kept = "";
+  return {
+    write(chunk: Uint8Array | string, stream: "stdout" | "stderr" = "stdout") {
+      log.write(chunk);
+      if (stream === "stdout" && kept.length < JUDGE_OUTPUT_BYTES) kept += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    },
+    output: () => kept,
+  };
+}
+
+/** Whether the judge stopped while it wrote a copy for the second kernel: it says when it begins one and when it is done. */
+function stoppedCopying(output: string): boolean {
+  const lines = output.split(/\r?\n/);
+  return lines.lastIndexOf("sj-copying") > lines.findLastIndex((line) => line.startsWith("sj-second "));
+}
+
+/**
+ * Has a second kernel, written apart from Lean's, check what the first accepted, in a container of
+ * its own so that whatever becomes of it costs nothing already found. A theorem it rejects is one
+ * the two disagree on, which is no verdict.
+ */
+async function askSecondKernel(
+  box: Sandbox,
+  image: ImageInfo,
+  judged: string,
+  output: string,
+  answers: JudgeAnswer[],
+  asks: readonly JudgeAsk[],
+  run: JudgeRun,
+  limits: Limits,
+  log: LogTail,
+  print: (line: string) => void,
+) {
+  // Each file the judge wrote is named by the first of the asks it answers for.
+  const groups = new Map<string, number[]>();
+  for (const line of output.split(/\r?\n/)) {
+    const listed = /^sj-second \[(\d+(?:,\d+)*)\]$/.exec(line)?.[1].split(",").map(Number);
+    if (listed?.every((i) => i < asks.length)) groups.set(String(listed[0]), listed);
+  }
+  if (groups.size === 0) return;
+  const files = [...groups.keys()];
+  const workspace = `${judged}-second`;
+  await mkdir(workspace, { recursive: true });
+  await rename(join(judged, SECOND_DIR), join(workspace, SECOND_DIR));
+  print(`Running nanoda, a second kernel, on what Lean's accepted.`);
+  const command = secondKernelCommand(files, limits.cpus);
+  const heard = listen(log);
+  const result = await box.run({ image, workspace, command, limits }, heard);
+  const said = readSecondKernel(result.timedOut || result.outOfMemory ? "" : heard.output(), files);
+  for (const [file, opinion] of said) {
+    for (const i of groups.get(file)!) {
+      answers[i] = opinion === "rejected"
+        ? { status: "unknown", reason: `Lean's kernel accepted ${asks[i].theorem} and nanoda, a second kernel, didn't; see judge.log`, axioms: [] }
+        : { ...answers[i], second: opinion };
+    }
+  }
+  const opinions = [...said.values()];
+  run.second = { command, result, said: opinions.includes("rejected") ? "rejected" : opinions.includes("unfinished") ? "unfinished" : "accepted" };
+}
+
 /** The most of the judge's output kept to read its answers from. */
 const JUDGE_OUTPUT_BYTES = 8 * 1024 * 1024;
 
+/** One compiled file to judge: its path now, its name in the judge's `compiled/`, and which run compiled it. */
+export interface CompiledFile {
+  from: string;
+  name: string;
+  /** Files of one run are read together and those of different runs never are, so none can change what another says. */
+  run?: string;
+}
+
+/** How many containers read compiled files at once. */
+const READERS = 4;
+
 /**
- * Runs the judge on compiled files: prepares its image, gives a fresh workspace nothing but the
- * judge's own program and the compiled files named, runs it with no network, and reads its
- * answers. Answers are null when the judge couldn't run or didn't finish, and the run says why.
+ * Puts Lean's compiled files into text: the files of each run in a container of their own, which
+ * holds nothing else but the program that reads them. Whatever it leaves is taken for text.
+ */
+async function readCompiled(box: Sandbox, image: ImageInfo, files: readonly CompiledFile[], to: string, scratch: string, limits: Limits, log: LogTail) {
+  const byRun = new Map<string, CompiledFile[]>();
+  for (const file of files) byRun.set(file.run ?? "", [...(byRun.get(file.run ?? "") ?? []), file]);
+  const groups = [...byRun.values()];
+  const runs: { command: string; result: RunResult }[] = [];
+  let next = 0;
+  const reader = async () => {
+    while (next < groups.length) {
+      const at = next++;
+      const workspace = join(scratch, `read-${at}`);
+      await mkdir(join(workspace, JUDGE_DIR), { recursive: true });
+      await mkdir(join(workspace, COMPILED_DIR), { recursive: true });
+      await writeFile(join(workspace, JUDGE_DIR, "Tell.lean"), LEAN_TELL);
+      for (const file of groups[at]) await copyCompiled(file.from, join(workspace, COMPILED_DIR, file.name));
+      const modules = [...new Set(groups[at].map((file) => file.name.split(".")[0]))];
+      const command = leanTellCommand(modules);
+      runs[at] = { command, result: await box.run({ image, workspace, command, limits }, log) };
+      for (const told of modules.map((name) => `${name}.txt`)) await copyCompiled(join(workspace, COMPILED_DIR, told), join(to, told));
+      await removeTree(workspace);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(READERS, groups.length) }, reader));
+  return runs;
+}
+
+/**
+ * Runs the judge on compiled files: prepares its image, puts Lean's files into text, gives a
+ * fresh workspace nothing but the judge's own program and that text (for Rocq, whose checker
+ * reads them itself, the compiled files), runs it with no network, and reads its answers. Answers are null when the judge couldn't run or didn't finish, and the run says why.
  */
 export async function runJudge(
   box: Sandbox,
   request: {
     image: JudgeImage;
     asks: readonly JudgeAsk[];
-    /** Each compiled file to give the judge: its path now, and its name in the judge's `compiled/`. */
-    compiled: readonly { from: string; name: string }[];
+    compiled: readonly CompiledFile[];
     /** A directory of the judge's own, which is gone when it returns. */
     dir: string;
     limits: Limits;
@@ -314,24 +498,41 @@ export async function runJudge(
     await mkdir(join(workspace, JUDGE_DIR), { recursive: true });
     await mkdir(join(workspace, COMPILED_DIR), { recursive: true });
     if (image.checker === "lean4") await writeFile(join(workspace, JUDGE_DIR, "Judge.lean"), LEAN_JUDGE);
-    for (const file of request.compiled) {
-      if (!/^[A-Za-z0-9_.]+$/.test(file.name)) throw new HarnessError(`${file.name} isn't a name the judge gives a compiled file`);
-      await copyCompiled(file.from, join(workspace, COMPILED_DIR, file.name));
+    for (const file of request.compiled) if (!/^[A-Za-z0-9_.]+$/.test(file.name)) throw new HarnessError(`${file.name} isn't a name the judge gives a compiled file`);
+    if (image.checker === "lean4") {
+      print(`Reading the compiled proofs into text in ${box.engine.name}, with no network, each run's apart from the others'.`);
+      run.read = await readCompiled(box, run.image, request.compiled, join(workspace, COMPILED_DIR), dir, limits, log);
+      const stopped = run.read.find(({ result }) => result.timedOut || result.outOfMemory)?.result;
+      if (stopped) run.failure = `Reading the compiled proofs ${stopped.timedOut ? `passed its time limit of ${limits.minutes} minutes and was stopped` : `ran out of memory, at its limit of ${limits.memory}`}.`;
+      if (run.failure) return { answers: null, run };
+    } else {
+      for (const file of request.compiled) await copyCompiled(file.from, join(workspace, COMPILED_DIR, file.name));
     }
     run.command = image.checker === "lean4" ? leanJudgeCommand(asks) : rocqJudgeCommand(asks);
-    let output = "";
-    const sink = {
-      write(chunk: Uint8Array | string) {
-        log.write(chunk);
-        if (output.length < JUDGE_OUTPUT_BYTES) output += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      },
-    };
-    print(`Running the judge in ${box.engine.name}, with no network, on the compiled proofs alone.`);
-    run.result = await box.run({ image: run.image, workspace, command: run.command, limits }, sink);
+    let heard = listen(log);
+    print(`Running the judge in ${box.engine.name}, with no network, on ${image.checker === "lean4" ? "that text" : "the compiled proofs"} alone.`);
+    run.result = await box.run({ image: run.image, workspace, command: run.command, limits }, heard);
+    // Writing a copy for the second kernel can take more than the judging did. Where that is what
+    // stopped the judge, its answers stand, and any it hadn't reached come from a run without one.
+    const copying = image.checker === "lean4" && stoppedCopying(heard.output());
+    if (copying && readLeanJudge(heard.output(), asks).some(({ reason }) => reason === UNANSWERED)) {
+      print("Running the judge again, without a copy for the second kernel, which stopped it.");
+      run.command = leanJudgeCommand(asks, false);
+      heard = listen(log);
+      run.result = await box.run({ image: run.image, workspace, command: run.command, limits }, heard);
+    } else if (copying) {
+      const answers = readLeanJudge(heard.output(), asks);
+      for (const answer of answers) if (answer.status === "checked") answer.second = "unfinished";
+      run.second = { said: "unfinished" };
+      return { answers, run };
+    }
     if (run.result.timedOut) run.failure = `The judge passed its time limit of ${limits.minutes} minutes and was stopped.`;
     else if (run.result.outOfMemory) run.failure = `The judge ran out of memory, at its limit of ${limits.memory}.`;
     if (run.failure) return { answers: null, run };
-    const answers = image.checker === "lean4" ? readLeanJudge(output, asks) : readRocqJudge(output, asks, request.assumptions);
+    if (image.checker === "rocq") return { answers: readRocqJudge(heard.output(), asks, request.assumptions), run };
+    const answers = readLeanJudge(heard.output(), asks);
+    if (copying) run.second = { said: "unfinished" };
+    else await askSecondKernel(box, run.image, workspace, heard.output(), answers, asks, run, limits, log, print);
     return { answers, run };
   } finally {
     await removeTree(dir);
@@ -342,164 +543,3 @@ export async function runJudge(
 export function judgeChecker(checker: ProofChecker): string {
   return checker === "lean4" ? "Lean's kernel, replaying every declaration" : "rocqchk, Rocq's independent checker";
 }
-
-/**
- * The judge's Lean program. It is the harness's own and never changes with the work. A compiled
- * module says what it holds, and whoever compiled it could have written anything there, so the
- * judge believes none of it. For each theorem it starts from the toolchain's own libraries alone
- * and hands the kernel every declaration of the modules involved, the statement's before the
- * proof's; then it answers from what the kernel holds at the end, never from the modules: whether
- * the theorem is there, whether it states exactly what it must, and which axioms it rests on,
- * found by walking the constants it uses.
- *
- * So a module's copy of a declaration counts for nothing once the kernel has its own: a second
- * theorem of a name it already has is dropped, and a second anything else is refused. The compiled
- * modules are never on the search path, so none can bring in another that the kernel wasn't given.
- * And Lean's Init is always loaded first, so a file that imports nothing can't declare a propext of
- * its own and pass for resting on Lean's. Loading modules this way runs none of their code: no
- * initializer runs, and no environment extension is loaded.
- */
-export const LEAN_JUDGE = String.raw`import Lean.CoreM
-import Lean.Replay
-import Lean.Data.Json
-
-open Lean
-
-/-- A compiled module as its file tells it: what it imports and what it declares. None of it is believed. -/
-structure Told where
-  imports : Array Name
-  constants : Std.HashMap Name ConstantInfo
-
-/-- Reads a compiled module as Lean's own import does: its other parts count only if it says it has them. -/
-unsafe def readTold (out : System.FilePath) (module : Name) : IO Told := do
-  let file := out / s!"{module}.olean"
-  unless (← file.pathExists) do throw <| IO.userError s!"{module} wasn't compiled"
-  let mut parts ← readModuleDataParts #[file]
-  if h : parts.size = 0 then throw <| IO.userError s!"{module} holds nothing" else
-  if parts[0].1.isModule then
-    let mut files := #[file]
-    for level in [OLeanLevel.server, OLeanLevel.private] do
-      let part := level.adjustFileName file
-      if (← part.pathExists) then files := files.push part else break
-    parts ← readModuleDataParts files
-  let mut imports := #[]
-  for (data, _) in parts do for i in data.imports do
-    unless imports.contains i.module do imports := imports.push i.module
-  let mut constants := {}
-  if let some (data, _) := parts.back? then
-    for name in data.constNames, info in data.constants do
-      constants := constants.insert name info
-  return { imports, constants }
-
-partial def axiomsOf (env : Kernel.Environment) (root : Name) : Array Name := Id.run do
-  let mut seen : NameSet := {}
-  let mut todo := #[root]
-  let mut found : NameSet := {}
-  while h : todo.size > 0 do
-    let c := todo[todo.size - 1]
-    todo := todo.pop
-    if seen.contains c then continue
-    seen := seen.insert c
-    let uses (e : Expr) := e.getUsedConstants
-    match env.find? c with
-    | some (.axiomInfo v) => found := found.insert c; todo := todo ++ uses v.type
-    | some (.defnInfo v) => todo := todo ++ uses v.type ++ uses v.value
-    | some (.thmInfo v) => todo := todo ++ uses v.type ++ uses v.value
-    | some (.opaqueInfo v) => todo := todo ++ uses v.type ++ uses v.value
-    | some (.quotInfo _) => pure ()
-    | some (.ctorInfo v) => todo := todo ++ uses v.type
-    | some (.recInfo v) => todo := todo ++ uses v.type
-    | some (.inductInfo v) => todo := todo ++ uses v.type ++ v.ctors.toArray
-    | none => found := found.insert c
-  return found.toArray.qsort Name.lt
-
-def nameOf (parts : Array Json) : Except String Name :=
-  parts.foldlM (init := Name.anonymous) fun n part => do
-    let s ← part.getStr?
-    if s.isEmpty then throw "an empty name part" else pure (Name.mkStr n s)
-
-def say (ask : Nat) (status : String) (reason : String) (axioms : Array Name := #[]) : IO Unit :=
-  IO.println <| "sj-judge " ++ (Json.mkObj [
-    ("ask", toJson ask), ("status", toJson status), ("reason", toJson reason),
-    ("axioms", toJson (axioms.map toString))]).compress
-
-structure Ask where
-  module : Name
-  thm : Name
-  states : Option (Name × Name)
-  before : Array Name
-  uses : Array Name
-
-/-- Every module an ask involves but the proof's own, in the order the kernel gets them. -/
-def Ask.earlier (ask : Ask) : Array Name := ask.before ++ (ask.states.map (·.1)).toArray ++ ask.uses
-
-def parseAsk (j : Json) : Except String Ask := do
-  let module := (← j.getObjValAs? String "module").toName
-  let thm ← nameOf (← j.getObjValAs? (Array Json) "theorem")
-  let states ← match j.getObjVal? "states" with
-    | .ok s => pure (some ((← s.getObjValAs? String "module").toName, ← nameOf (← s.getObjValAs? (Array Json) "name")))
-    | .error _ => pure none
-  let modules (key : String) := match j.getObjVal? key with
-    | .ok a => do (← a.getArr?).mapM fun m => return (← m.getStr?).toName
-    | .error _ => pure #[]
-  return { module, thm, states, before := ← modules "before", uses := ← modules "uses" }
-
-/-- Answers every ask about one proof module read beside the same others. -/
-unsafe def judge (out : System.FilePath) (asks : Array (Nat × Ask)) : IO Unit := do
-  let some (_, first) := asks[0]? | return
-  let modules := first.earlier.push first.module
-  let all (status why : String) := for (i, _) in asks do say i status why
-  let mut told : Array (Name × Told) := #[]
-  try for m in modules do told := told.push (m, ← readTold out m)
-  catch e => return ← all "unknown" s!"the compiled proof couldn't be loaded: {e}"
-  -- The libraries the modules import, from the toolchain and the image, and Init whatever they say.
-  let mut libraries := #[.mkSimple "Init"]
-  for (_, t) in told do for i in t.imports do
-    unless libraries.contains i || modules.contains i do libraries := libraries.push i
-  let base? ← (try pure (.ok (← importModules (libraries.map ({ module := · })) {} 0 (loadExts := false)))
-    catch e => pure (.error (toString e)) : IO (Except String Environment))
-  let base ← match base? with
-    | .ok base => pure base
-    | .error why => return ← all "unknown" s!"what the compiled proof imports couldn't be loaded: {why}"
-  let mut env := base.toKernelEnv
-  -- What the kernel holds before the statement's own module, and before the proof's.
-  let mut beforeStatement := env
-  let mut beforeProof := env
-  for (m, t) in told do
-    if first.states.any (·.1 == m) then beforeStatement := env
-    if m == first.module then beforeProof := env
-    match ← (try pure (.ok (← env.replay t.constants)) catch e => pure (.error (toString e)) : IO (Except String Kernel.Environment)) with
-    | .ok next => env := next
-    | .error why => return ← all "failed" s!"the kernel rejected a declaration: {why}"
-  for (i, ask) in asks do
-    if (beforeProof.find? ask.thm).isSome then
-      say i "failed" s!"{ask.thm} isn't declared in the proof itself"; continue
-    let some info := env.find? ask.thm | say i "failed" s!"{ask.thm} isn't in the compiled proof"; continue
-    unless info matches .thmInfo _ do say i "failed" s!"{ask.thm} isn't a theorem"; continue
-    if let some (_, stmt) := ask.states then
-      if (beforeStatement.find? stmt).isSome then
-        say i "failed" s!"{stmt} doesn't come from the statement"; continue
-      let some s := beforeProof.find? stmt | say i "failed" s!"{stmt} isn't in the statement"; continue
-      let expected := mkConst stmt (info.levelParams.map mkLevelParam)
-      unless info.type == expected && s.levelParams.length == info.levelParams.length do
-        say i "failed" s!"{ask.thm} states something other than the goal"; continue
-    say i "checked" s!"the kernel accepted {ask.thm}" (axiomsOf env ask.thm)
-
-unsafe def main (args : List String) : IO UInt32 := do
-  let [request] := args | IO.eprintln "The judge takes one JSON argument."; return 2
-  let some (out, asks) := (do
-      let j ← Json.parse request
-      let out ← j.getObjValAs? String "out"
-      let asks ← (← j.getObjValAs? (Array Json) "asks").mapM parseAsk
-      return (out, asks) : Except String _).toOption
-    | IO.eprintln "The judge's request isn't what it expects."; return 2
-  -- The compiled modules stay off the search path: only the libraries are ever imported.
-  initSearchPath (← findSysroot)
-  let mut left := asks.mapIdx fun i ask => (i, ask)
-  while h : left.size > 0 do
-    let (_, first) := left[0]
-    let together := fun ((_, ask) : Nat × Ask) => ask.module == first.module && ask.earlier == first.earlier && ask.states.map (·.1) == first.states.map (·.1)
-    judge out (left.filter together)
-    left := left.filter (!together ·)
-  return 0
-`;

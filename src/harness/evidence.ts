@@ -218,10 +218,18 @@ function proofResults(verdicts: VerdictsRecord, run: RunRecord | null): string[]
   }
   lines.push(
     "",
-    "Checked in two steps. The first compiled each proof file, under a module name the harness chose, in the image the bundle declares; a proof file runs code while it is compiled and can print what it likes, so `run.log` is only the record of what that step printed. The second, the judge, ran in a fresh container built from the pinned checker alone, given nothing but the compiled files: it ran none of their code, had the kernel check every declaration in them again (Lean's kernel replaying them, or Rocq's independent checker, rocqchk), and worked out itself what each theorem rests on. Only the judge's answer decides.",
+    "Checked in separate steps. The first compiled each proof file, under a module name the harness chose, in the image the bundle declares; a proof file runs code while it is compiled and can print what it likes, so `run.log` is only the record of what that step printed. The last, the judge, ran in a fresh container built from the pinned checker alone, given nothing but the compiled files (for Lean, what they declare, which another container wrote out as text): it ran none of their code, had the kernel check every declaration in them again (Lean's kernel replaying them, or Rocq's independent checker, rocqchk), and worked out itself what each theorem rests on. Only the judge's answer decides.",
   );
   for (const judge of run?.judges ?? []) {
     if (judge.failure) lines.push("", `The ${judge.checker === "lean4" ? "Lean" : "Rocq"} judge didn't run to the end: ${judge.failure}`);
+    if (judge.second) {
+      const made = {
+        accepted: "accepted every theorem the judge passed, with all it rests on",
+        rejected: "didn't accept every theorem the judge passed, and those it didn't have no verdict",
+        unfinished: "didn't finish checking what the judge passed, so some of it rests on Lean's kernel alone",
+      }[judge.second.said];
+      lines.push("", `nanoda, a second kernel this toolchain ships, ${made}.`);
+    }
   }
   const unfinished = verdicts.unfinished ?? [];
   lines.push("", "## Unfinished-proof keywords", "");

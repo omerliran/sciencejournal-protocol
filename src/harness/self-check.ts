@@ -132,7 +132,7 @@ export async function selfCheck(bundleDir: string, options: SelfCheckOptions, de
   }
   await checkFlagged(files, paths, deps, sizes);
   if (reproducible.length === 0 && provable.length === 0) {
-    deps.print("No claim's evidence has a computation or a proof, so there is nothing to re-run or check.");
+    deps.print("No claim's evidence has a computation or a proof in the bundle, so there is nothing to re-run or check.");
     return 0;
   }
 

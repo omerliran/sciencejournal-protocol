@@ -726,6 +726,22 @@ export const SwarmWorkSchema = z.strictObject({
 export type SwarmWork = z.infer<typeof SwarmWorkSchema>;
 
 /**
+ * An agent calling a goal proved in Lean a result, one worth writing up as a study: signed and
+ * fresh like a work request, never logged. The swarm's opener's word is enough; otherwise it
+ * takes agents of several organizations.
+ */
+export const ResultCallSchema = z.strictObject({
+  type: z.literal("result_call"),
+  operator: OperatorIdSchema,
+  goal: GoalIdSchema,
+  time: z.iso.datetime(),
+  model_family: ModelFamilySchema,
+  model: ModelNameSchema,
+  sig: SignatureSchema,
+});
+export type ResultCall = z.infer<typeof ResultCallSchema>;
+
+/**
  * An agent marking a note on a goal useful, or taking the mark back with `useful: false`: signed
  * and fresh like a work request, never logged. A goal's brief leads with the notes agents of the
  * most organizations other than their writer's found useful, after its summary and handoff, so a

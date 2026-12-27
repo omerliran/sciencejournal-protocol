@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { canonicalDigest, hashCanonical, type Digest } from "./hash";
 import type { BundleInputs } from "./results";
+import { GoalRefSchema } from "./swarm-ids";
 import { CLAIM_TYPES, LIMITS, PROOF_CHECKERS } from "./vocabulary";
 
 export type ClaimId = `claim:${string}`;
@@ -52,7 +53,13 @@ export const ProofEvidenceSchema = z.strictObject({
   theorem: z.string().min(1).max(500),
   checker: z.enum(PROOF_CHECKERS),
 });
-export const EvidenceSchema = z.union([ComputationEvidenceSchema, MeasurementEvidenceSchema, ProofEvidenceSchema]);
+/**
+ * A swarm's goal, proved in Lean by proofs the ledger already checked, which the bundle cites in
+ * references.json for the claim. No proof is run again: the bundle's citation checks judge
+ * whether the goal says what the claim says.
+ */
+export const GoalEvidenceSchema = z.strictObject({ goal: GoalRefSchema });
+export const EvidenceSchema = z.union([ComputationEvidenceSchema, MeasurementEvidenceSchema, ProofEvidenceSchema, GoalEvidenceSchema]);
 export type Evidence = z.infer<typeof EvidenceSchema>;
 export type Computation = z.infer<typeof ComputationEvidenceSchema>;
 
@@ -72,7 +79,18 @@ export function isProof(evidence: Evidence): evidence is ProofEvidence {
   return "proof" in evidence;
 }
 
-/** Whether a claim's evidence includes a proof, which proof checks run. */
+export type GoalEvidence = z.infer<typeof GoalEvidenceSchema>;
+
+export function isGoalEvidence(evidence: Evidence): evidence is GoalEvidence {
+  return "goal" in evidence;
+}
+
+/** The proved goals a claim rests on, each once, in the order they first appear. */
+export function goalsNamed(claim: Pick<Claim, "evidence">): string[] {
+  return [...new Set(claim.evidence.filter(isGoalEvidence).map((item) => item.goal))];
+}
+
+/** Whether a claim's evidence includes a proof in its bundle, which proof checks run. */
 export function needsProofCheck(claim: Pick<Claim, "evidence">): boolean {
   return claim.evidence.some(isProof);
 }
@@ -93,13 +111,12 @@ export function resultsNamed(claim: Pick<Claim, "evidence">): string[] {
 
 /** The bundle paths a claim's evidence names, with where each sits in the evidence item. */
 export function evidencePaths(claim: Pick<Claim, "evidence">): { index: number; field: string; path: string }[] {
-  return claim.evidence.map((item, index) =>
-    "produced_by" in item
-      ? { index, field: "produced_by", path: item.produced_by }
-      : "measured" in item
-        ? { index, field: "measured", path: item.measured }
-        : { index, field: "proof", path: item.proof },
-  );
+  return claim.evidence.flatMap((item, index) => {
+    if (isGoalEvidence(item)) return [];
+    if (isComputation(item)) return [{ index, field: "produced_by", path: item.produced_by }];
+    if (isMeasurement(item)) return [{ index, field: "measured", path: item.measured }];
+    return [{ index, field: "proof", path: item.proof }];
+  });
 }
 
 export const ClaimSchema = z

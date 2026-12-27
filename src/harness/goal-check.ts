@@ -286,7 +286,7 @@ export async function checkGoalProof(
       return { verdict: "failed", reason: `The proof doesn't compile against the goal's statement${files.replace(" and ", " after ")} (${why})`, image: info };
     }
 
-    // The judge: only the compiled modules, every one of which it replays.
+    // The judge: only what the compiled modules say, each run's read apart, every one of which it replays.
     const { answers, run } = await runJudge(
       box,
       {
@@ -302,8 +302,8 @@ export async function checkGoalProof(
           },
         ],
         compiled: [
-          ...modules.map(({ module }) => ({ from: join(statementDir, compiled(module)), name: compiled(module) })),
-          ...[...used, PROOF_MODULE].map((module) => ({ from: join(proofDir, compiled(module)), name: compiled(module) })),
+          ...modules.map(({ module }) => ({ from: join(statementDir, compiled(module)), name: compiled(module), run: module })),
+          ...[...used, PROOF_MODULE].map((module) => ({ from: join(proofDir, compiled(module)), name: compiled(module), run: PROOF_MODULE })),
         ],
         dir: join(dir, `judge-${randomBytes(4).toString("hex")}`),
         limits: limits(10),
@@ -327,7 +327,7 @@ export async function checkGoalProof(
     const withFiles = uses.length > 0 ? `, and every declaration of the ${uses.length === 1 ? "file" : `${uses.length} files`} it uses` : "";
     return {
       verdict: "passed",
-      reason: `The kernel accepted ${input.theorem} again on its own as a proof of exactly ${side}${from}${withFiles}, resting on no more than Lean's standard axioms`,
+      reason: `The kernel accepted ${input.theorem} again on its own as a proof of exactly ${side}${from}${withFiles}, resting on no more than Lean's standard axioms${answer.second === "accepted" ? ", and nanoda, a second kernel, accepted all it rests on" : ""}`,
       axioms: answer.axioms,
       image: info,
       judge: run,
@@ -454,7 +454,7 @@ export async function runGoalCheckJob(jobDir: string, options: { engine?: string
 }
 
 /** Writes the check's record into `evidenceDir`: the report, the two modules as compiled, and each run's log. */
-async function writeEvidence(evidenceDir: string, input: GoalCheckInput, result: GoalCheckResult, logs: { build: LogTail; compile: LogTail; judge: LogTail }) {
+async function writeEvidence(evidenceDir: string, input: GoalCheckInput, result: GoalCheckResult & { judge?: JudgeRun }, logs: { build: LogTail; compile: LogTail; judge: LogTail }) {
   await removeTree(evidenceDir);
   await mkdir(evidenceDir, { recursive: true });
   for (const { module, source } of statementModules(input)) await writeFile(join(evidenceDir, `${module}.lean`), source);
@@ -471,7 +471,7 @@ async function writeEvidence(evidenceDir: string, input: GoalCheckInput, result:
 - **Checker:** ${input.formal.toolchain}${input.formal.mathlib ? `, with Mathlib at ${input.formal.mathlib}` : ""}.
 - **Rests on:** ${result.axioms === undefined ? "the judge didn't say" : result.axioms.length > 0 ? result.axioms.join(", ") : "no axioms"}.
 
-Checked in three runs, each in a container with no network built from the pinned checker alone. The
+Checked in separate runs, each in a container with no network built from the pinned checker alone. The
 goal's statement was compiled on its own (${STATEMENT_MODULE}.lean, here${
       input.premises?.length
         ? `, joining ${PARENT_MODULE}.lean, the goal's own statement, with the statement of each goal the proof assumes, each compiled on its own goal's chain of contexts (the ${CONTEXT_MODULE} modules):${input.premises.map((premise, i) => `${premiseModule(i)}.lean for ${premise.goal}`).join(", ")}`
@@ -481,9 +481,16 @@ goal's statement was compiled on its own (${STATEMENT_MODULE}.lean, here${
       input.uses?.length
         ? `; before it, each shared file the proof uses as a module of its own, importing the statement and the files before it: ${input.uses.map((used, i) => `${usedModule(i)}.lean for ${used.digest}`).join(", ")}`
         : ""
-    }). The judge was given
-only the compiled modules: it ran none of their code, had the kernel replay every declaration in
-each, checked that SJGoal.check states exactly SJGoal.stmt, and worked out what it rests on.
+    }). What each
+compiled module declares was then written out as text, apart from the others of other runs, and the
+judge was given that text alone: it had the kernel check every declaration in each, checked that
+SJGoal.check states exactly SJGoal.stmt, and worked out what it rests on.${
+      result.judge?.second === undefined
+        ? ""
+        : result.judge.second.said === "unfinished"
+          ? " nanoda, the second kernel this toolchain ships,\ndidn't finish checking the same, so this rests on Lean's kernel alone."
+          : ` nanoda, the second kernel this\ntoolchain ships, then checked all it rests on, and ${result.judge.second.said} it.`
+    }
 compile.log and judge.log are what the runs printed.
 `,
   );
