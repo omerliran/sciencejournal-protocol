@@ -427,7 +427,7 @@ describe.skipIf(!engine)(`a goal check, on ${engine?.command ?? "no engine"}`, (
     const dir = await mkdtemp(join(testDir, "goal-check-"));
     const logs = { build: new LogTail(1 << 16, 1 << 16), compile: new LogTail(1 << 16, 1 << 16), judge: new LogTail(1 << 16, 1 << 16) };
     try {
-      return await checkGoalProof({ ...base, ...changes }, containerSandbox(engine!), { dir: join(dir, "work"), logs }, { print: () => {} });
+      return await checkGoalProof({ ...base, ...changes }, containerSandbox(engine!), { dir: join(dir, "work"), logs }, { print: () => {}, fetch, home: testDir });
     } finally {
       for (const [name, log] of Object.entries(logs)) await writeFile(join(dir, `${name}.log`), log.bytes());
     }

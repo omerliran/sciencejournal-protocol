@@ -12,6 +12,7 @@ import { HarnessError, type Deps } from "./context";
 import { BUILD_LOG, RUN_LOG } from "./evidence";
 import { LogTail, readJsonFile, removeTree, writeJsonFile, writeUnder } from "./files";
 import { copyCompiled, judgeImageKey, LEAN_PATH_FILE, runJudge, type JudgeImage, type JudgeRun } from "./judge";
+import { whyNotJudged } from "./mathlib";
 import { assumptions, STANDARD_AXIOMS } from "./proof-check";
 import { containerSandbox, findEngine, ImageError, type ImageInfo, type Limits, type RunResult, type Sandbox } from "./sandbox";
 import { HARNESS } from "./version";
@@ -183,7 +184,7 @@ export async function checkGoalProof(
   input: GoalCheckInput,
   box: Sandbox,
   { dir, logs }: { dir: string; logs: { build: LogTail; compile: LogTail; judge: LogTail } },
-  deps: Pick<Deps, "print">,
+  deps: Pick<Deps, "print" | "fetch" | "home" | "sleep">,
 ): Promise<GoalCheckResult & { image?: ImageInfo; judge?: JudgeRun }> {
   const image: JudgeImage = { checker: "lean4", toolchain: input.formal.toolchain, ...(input.formal.mathlib && { mathlib: input.formal.mathlib }) };
   const plan = { from: "judge" as const, image };
@@ -195,6 +196,8 @@ export async function checkGoalProof(
   });
   const leanPath = (extra: string) => `LEAN_PATH="$(cat ${LEAN_PATH_FILE})${extra}"`;
   try {
+    const unfit = await whyNotJudged(image, deps);
+    if (unfit) return { verdict: "could_not_run", reason: unfit };
     deps.print(`Preparing the image for ${input.formal.toolchain}${input.formal.mathlib ? ` with Mathlib at ${input.formal.mathlib}` : ""}.`);
     let info: ImageInfo;
     try {

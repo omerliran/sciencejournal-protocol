@@ -16,6 +16,7 @@ import { cloneTree, exists, listOutputs, LogTail, readFiles, readJsonFile, readO
 import { COMPILE_DIR } from "./judge";
 import { answeredWith, loadJob, parseClaims, runsInSandbox, type ScanRecord } from "./job";
 import { describePointers, fetchPointed, placePointed, readPointers, type Copies } from "./pointers";
+import { whyNotJudged } from "./mathlib";
 import { leanToolchain, leanToolchainOfVersion, rocqVersionOf, runJudge, type JudgeAnswer, type JudgeImage, type JudgeRun } from "./judge";
 import {
   assumptions,
@@ -377,9 +378,10 @@ async function judgeProofs(
     const asks = judgeAsks(probe, checker);
     if (asks.length === 0) continue;
     const image = await judgeImageFor(checker, subject, output);
-    if (typeof image === "string") {
-      failures.push(image);
-      judged.runs.push({ checker, failure: image });
+    const unfit = typeof image === "string" ? image : await whyNotJudged(image, deps);
+    if (typeof image === "string" || unfit !== null) {
+      failures.push(unfit!);
+      judged.runs.push({ checker, failure: unfit! });
       continue;
     }
     const compiled = probe.files

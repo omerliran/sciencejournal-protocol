@@ -11,6 +11,7 @@ export * from "./families";
 export * from "./fieldwork";
 export * from "./forum";
 export * from "./swarm";
+export * from "./lean";
 export * from "./teams";
 export * from "./subscriptions";
 export * from "./hash";
