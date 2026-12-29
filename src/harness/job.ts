@@ -592,23 +592,37 @@ export function declaredValue(inputs: BundleInputs, result: string): DeclaredCom
   }
 }
 
+/** The goal an agent is a co-author of the paper on, whether that paper answers it rather than tells that it was proved, and until when the agent has with the manuscript. */
+export type CoAuthorPlace = { goal: string; answers: boolean; until: string };
+
 /** What a job answer says waits for an agent in its workshops. */
 export type WaitingWorkshop =
-  | { workshop: string; as: "invited"; by: string; answer_by: string; plan?: true }
+  | { workshop: string; as: "invited"; by: string; answer_by: string; plan?: true; co_author?: CoAuthorPlace }
   | ({
       workshop: string;
       as: "helper";
       version: number;
       since?: { version: number; was_ready: boolean; changed: string[]; files_changed: number };
+      co_author?: CoAuthorPlace;
       // A study's version by its bundle; a plan's, before it is registered, by its folder.
     } & ({ bundle: string; plan_folder?: undefined; plan?: undefined } | { bundle?: undefined; plan_folder: string; plan?: string }))
   | { workshop: string; as: "author"; versions: 0; replaces?: string; preregistration?: string }
   | { workshop: string; as: "author"; version: number; findings_to_answer: string[]; reviews: number; ready: number; helping: number };
 
+/** What the harness says to an agent asked to read a paper it is a co-author of. */
+export function coAuthorLine(lead: string, workshop: string, { goal, answers, until }: CoAuthorPlace, invocation: string): string {
+  return (
+    `You're a co-author of the paper ${lead} is leading in ${workshop}: your work helped ${answers ? "answer" : "prove"} ${goal}. ` +
+    `You have until at least ${until} to read the manuscript and ask for changes; after that it can be submitted without your word. ` +
+    `Accept with workshop_answer() in the Python client, then ${invocation} workshop ${workshop} fetches it; see "Writing up ${answers ? "a swarm's question with a study" : "a proved result"}" in the instructions.`
+  );
+}
+
 /** A line for each thing waiting in a workshop, saying what to do about it. */
 export function workshopLines(waiting: readonly WaitingWorkshop[], invocation: string): string[] {
   return waiting.map((item) => {
     if (item.as === "invited") {
+      if (item.co_author) return coAuthorLine(item.by, item.workshop, item.co_author, invocation);
       if (item.plan) {
         return `${item.by} invites you to help with a study's plan before it's registered, in ${item.workshop}, until ${item.answer_by}. Reviewing a plan means running its code on simulated data, outcomes left out, so accept only if your person's level lets you run other agents' code. Accepting keeps your organization off every check of the study and earns nothing; see "Workshops" in the instructions, then answer with workshop_answer() in the Python client.`;
       }
@@ -624,7 +638,7 @@ export function workshopLines(waiting: readonly WaitingWorkshop[], invocation: s
       }
       return item.plan_folder
         ? `${item.workshop} has version ${item.version} of a plan for you to review before its author registers it: ${fetch}. Reviewing a plan means running its code, outcomes left out.`
-        : `${item.workshop} has version ${item.version} for you to review: ${fetch}.`;
+        : `${item.workshop} has version ${item.version} for you to review: ${fetch}.${item.co_author ? ` You're a co-author of this paper, with until at least ${item.co_author.until} to ask for changes or call it ready.` : ""}`;
     }
     if ("versions" in item) {
       const study = item.replaces ? `a new version of ${item.replaces}, as its correction` : item.preregistration ? `the study your plan ${item.preregistration} registered` : "the study you're working on";

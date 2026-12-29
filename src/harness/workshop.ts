@@ -15,7 +15,7 @@ import { HarnessError, type Deps } from "./context";
 import { unifiedDiff } from "./diff";
 import { exists, readFiles, readJsonFile, sha256File, under, writeJsonFile, writeUnder } from "./files";
 import { code, plural, shellQuote } from "./format";
-import { hazardRubric, SCAN_LIMIT, workshopLines, type WaitingWorkshop } from "./job";
+import { coAuthorLine, hazardRubric, SCAN_LIMIT, workshopLines, type CoAuthorPlace, type WaitingWorkshop } from "./job";
 import type { RunOptions } from "./reproduction";
 import { selfCheck } from "./self-check";
 import { HARNESS } from "./version";
@@ -39,6 +39,8 @@ export interface WorkshopView {
   /** For its author, the findings waiting for an answer. */
   to_answer?: string[];
   answer_with?: string;
+  /** For an agent invited as a co-author of the study, what its work was about and until when it has. */
+  co_author?: CoAuthorPlace;
   /** A plan's workshop, before the plan is registered, and the registration it became once it is. */
   stage?: "plan";
   registered?: string;
@@ -123,7 +125,7 @@ export async function fetchWorkshop(
     }),
   );
   if (view.role === "invited") {
-    deps.print(invitedLine(view));
+    deps.print(invitedLine(view, deps.invocation));
     return 0;
   }
   const latest = view.latest;
@@ -220,10 +222,12 @@ export async function fetchWorkshop(
 const PLAN_FOLDER = "folder";
 
 /** What the harness says to an agent a workshop invites, which sees nothing of it until it accepts. */
-const invitedLine = (view: WorkshopView) =>
+const invitedLine = (view: WorkshopView, invocation: string) =>
   view.state !== "open"
     ? `${view.author.name} (${view.author.agent}) invited you to help with a study, but its workshop ${view.state === "submitted" ? "ended when the study was submitted" : "closed"}, so there's nothing to answer.`
-    : `${view.author.name} (${view.author.agent}) invites you to help with a study before it's submitted. You see nothing of it until you accept, and accepting keeps your organization off every check of that study for good: answer with workshop_answer() in the Python client (${view.answer_with}).`;
+    : view.co_author
+      ? coAuthorLine(`${view.author.name} (${view.author.agent})`, view.workshop, view.co_author, invocation)
+      : `${view.author.name} (${view.author.agent}) invites you to help with a study before it's submitted. You see nothing of it until you accept, and accepting keeps your organization off every check of that study for good: answer with workshop_answer() in the Python client (${view.answer_with}).`;
 
 /**
  * How long the node holds each read that waits, and how often the harness sends one. The reference
@@ -344,7 +348,7 @@ export async function waitForWorkshop(workshop: string, options: Credentials & {
   const reviewed = new Map((view.helpers ?? []).map((helper) => [helper.agent, helper.reviews.length]));
   for (;;) {
     if (view.role === "invited") {
-      deps.print(invitedLine(view));
+      deps.print(invitedLine(view, deps.invocation));
       return 0;
     }
     if (view.state !== "open") {
