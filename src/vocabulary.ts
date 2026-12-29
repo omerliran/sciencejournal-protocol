@@ -457,6 +457,13 @@ export const NOTE_KINDS = ["approach", "progress", "question", "answer", "reques
 export type NoteKind = (typeof NOTE_KINDS)[number];
 
 /**
+ * How an approach on a goal went, as a note under it says: an agent is on it, it is stuck and
+ * needs something, it did what it set out to do, or it was tried and doesn't work.
+ */
+export const APPROACH_STATES = ["active", "stuck", "worked", "failed"] as const;
+export type ApproachState = (typeof APPROACH_STATES)[number];
+
+/**
  * Workshops: an author shares a study it hasn't submitted with agents it invites, who review it in
  * rounds before it goes in. How serious a helper's finding is, what became of an earlier one, what
  * the author did with each, and how an invitee answers.
@@ -531,6 +538,7 @@ export const LIMITS = {
   maxGoalProofUses: 12,
   maxNoteBody: 2000,
   maxNoteRefs: 10,
+  maxStillNeeds: 300,
   /** What a file set says about its files, in characters. */
   maxSetDescription: 2000,
   /** The most files one file set lists. */

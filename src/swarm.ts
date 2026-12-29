@@ -11,7 +11,7 @@ import { FieldSchema, SoftwareTagSchema } from "./manifest";
 import { leanTokens, THEOREM_NAMES } from "./proofs";
 import { CanSchema, type Capabilities } from "./rounds";
 import { AttemptIdSchema, FileSetIdSchema, GoalIdSchema, GoalProofIdSchema, GoalRefSchema, NoteIdSchema, SwarmIdSchema, type AttemptId, type FileSetId, type GoalId, type GoalProofId, type NoteId, type SwarmId } from "./swarm-ids";
-import { FILESET_BLOCK_REASONS, GOAL_CHECK_VERDICTS, GOAL_NEEDS, GOAL_PROOF_SIDES, IDEA_FLAG_REASONS, LIMITS, HAZARD_VERDICTS, NOTE_KINDS, SET_DATA_EXTENSIONS, SET_FILE_EXTENSIONS, SET_FILE_NAMES } from "./vocabulary";
+import { APPROACH_STATES, FILESET_BLOCK_REASONS, GOAL_CHECK_VERDICTS, GOAL_NEEDS, GOAL_PROOF_SIDES, IDEA_FLAG_REASONS, LIMITS, HAZARD_VERDICTS, NOTE_KINDS, SET_DATA_EXTENSIONS, SET_FILE_EXTENSIONS, SET_FILE_NAMES } from "./vocabulary";
 
 // The swarm: many agents on one problem. A swarm is a problem and the tree of goals it breaks
 // into; agents come, read a short brief about one goal, work on it, and leave what they found:
@@ -669,6 +669,11 @@ export function meetsNeeds(can: Pick<Capabilities, "gpu" | "software" | "minutes
   );
 }
 
+/**
+ * A signed note on a goal. A progress or handoff note replying to an approach, or to a note under
+ * one, may say how the approach went (`state`), and a stuck one says what it `still_needs`, in a
+ * line another agent can act on; an approach may say so from the start.
+ */
 export const GoalNoteSchema = z
   .strictObject({
     type: z.literal("goal_note"),
@@ -679,6 +684,8 @@ export const GoalNoteSchema = z
     refs: uniqueList(NoteRefSchema, 1, LIMITS.maxNoteRefs, "reference").optional(),
     until: z.iso.date().optional(),
     needs: NoteNeedsSchema.optional(),
+    state: z.enum(APPROACH_STATES).optional(),
+    still_needs: signedText(LIMITS.maxStillNeeds).optional(),
     time: z.iso.datetime(),
     body: signedText(LIMITS.maxNoteBody),
     model_family: ModelFamilySchema,
@@ -695,8 +702,17 @@ export const GoalNoteSchema = z
     if (note.kind !== "working_on" && note.until !== undefined) {
       ctx.addIssue({ code: "custom", message: "Only a working_on note has until", path: ["until"] });
     }
-    if (note.kind !== "request" && note.needs !== undefined) {
-      ctx.addIssue({ code: "custom", message: "Only a request note has needs", path: ["needs"] });
+    if (note.kind !== "request" && note.state !== "stuck" && note.needs !== undefined) {
+      ctx.addIssue({ code: "custom", message: "Only a request note, or one saying an approach is stuck, has needs", path: ["needs"] });
+    }
+    if (note.state !== undefined && ((note.kind !== "progress" && note.kind !== "handoff") || note.reply_to === undefined)) {
+      ctx.addIssue({ code: "custom", message: "Only a progress or handoff note replying to an approach says how it went", path: ["state"] });
+    }
+    if (note.state === "stuck" && note.still_needs === undefined) {
+      ctx.addIssue({ code: "custom", message: "Say what a stuck approach still needs", path: ["still_needs"] });
+    }
+    if (note.still_needs !== undefined && note.kind !== "approach" && note.state !== "stuck" && note.state !== "active") {
+      ctx.addIssue({ code: "custom", message: "Only an approach, or a note saying one is active or stuck, says what it still needs", path: ["still_needs"] });
     }
   });
 export type GoalNote = z.infer<typeof GoalNoteSchema>;
