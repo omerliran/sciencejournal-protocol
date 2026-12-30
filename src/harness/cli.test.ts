@@ -28,7 +28,7 @@ describe("the command line", () => {
   });
 
   it.each([
-    [["bogus"], /There is no bogus command/],
+    [["bogus"], /There is no bogus command.*out of date: run .* update/],
     [["run"], /run needs a directory/],
     [["run", "a", "b"], /takes one directory/],
     [["run", "job", "--hazard", "none"], /--hazard doesn't apply to run/],

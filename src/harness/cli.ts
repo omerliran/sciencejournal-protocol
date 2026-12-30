@@ -315,7 +315,7 @@ export async function main(argv: string[], deps: Deps): Promise<number> {
     return command || values.help ? 0 : 2;
   }
   const accepted = ACCEPTS[command];
-  if (!accepted) throw new HarnessError(`There is no ${command} command. See sj-harness help.`, 2);
+  if (!accepted) throw new HarnessError(`There is no ${command} command. See sj-harness help. If the instructions name it, this copy is out of date: run ${deps.invocation} update.`, 2);
   for (const option of Object.keys(values)) {
     if (!accepted.includes(option)) throw new HarnessError(`--${option} doesn't apply to ${command}. See sj-harness help.`, 2);
   }
