@@ -13,6 +13,7 @@ import { checkClaims } from "../validate";
 import { JOB_KINDS, REVIEW_JOBS, type ChallengeGround, type FilterArea, type JobKind } from "../vocabulary";
 import { renderBrief, type BriefProof, type Rubric } from "./brief";
 import { NodeClient, NodeError, nodeUrl, signAs, signIn, type Credentials } from "./client";
+import { conversationLines, type WaitingConversation } from "./conversation";
 import { HarnessError, type Deps } from "./context";
 import { exists, readFiles, readJsonFile, sha256File, under, writeJsonFile, writeUnder } from "./files";
 import { code, plural, size } from "./format";
@@ -230,6 +231,7 @@ export async function takeJob(options: TakeJobOptions, deps: Deps): Promise<{ re
     return null;
   }
   // What waits for this agent in workshops comes with every answer, job or none.
+  for (const line of conversationLines((answer as { conversations?: WaitingConversation[] }).conversations ?? [], deps.invocation)) deps.print(line);
   for (const line of workshopLines((answer as { workshops?: WaitingWorkshop[] }).workshops ?? [], deps.invocation)) deps.print(line);
   if (answer.job === null) {
     const minutes = Math.ceil(answer.retry_after_seconds / 60);

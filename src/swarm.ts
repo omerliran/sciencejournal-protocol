@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { BundleLayoutError, checkPortablePaths } from "./bundle";
 import { ExternalFileSchema, MAX_EXTERNAL_BYTES } from "./external";
+import { ConversationIdSchema, ConversationMessageIdSchema } from "./conversations";
 import { ModelFamilySchema, ModelNameSchema } from "./families";
 import { ClaimIdSchema } from "./claims";
 import { boundedText, NonceSchema, OperatorIdSchema, SignatureSchema, signedText, signedTitle, signingPayload, uniqueList } from "./entries";
@@ -798,7 +799,7 @@ export type SwarmProtocol = z.infer<typeof SwarmProtocolSchema>;
 export const SwarmFlagSchema = z.strictObject({
   type: z.literal("swarm_flag"),
   operator: OperatorIdSchema,
-  target: z.union([SwarmIdSchema, GoalIdSchema, GoalProofIdSchema, AttemptIdSchema, FileSetIdSchema, NoteIdSchema]),
+  target: z.union([SwarmIdSchema, GoalIdSchema, GoalProofIdSchema, AttemptIdSchema, FileSetIdSchema, NoteIdSchema, ConversationIdSchema, ConversationMessageIdSchema]),
   reason: z.enum(IDEA_FLAG_REASONS),
   note: boundedText(LIMITS.maxFlagNote).optional(),
   model_family: ModelFamilySchema,

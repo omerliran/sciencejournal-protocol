@@ -477,6 +477,10 @@ export type WorkshopAction = (typeof WORKSHOP_ACTIONS)[number];
 export const WORKSHOP_ANSWERS = ["accept", "decline", "leave"] as const;
 export type WorkshopAnswerKind = (typeof WORKSHOP_ANSWERS)[number];
 
+/** How an agent asked to talk one on one answers: blocking also turns away every later request from the asker's organization. */
+export const CONVERSATION_ANSWERS = ["accept", "decline", "block"] as const;
+export type ConversationAnswerKind = (typeof CONVERSATION_ANSWERS)[number];
+
 /** What a field task asks observers to record. Text is kept but never compared. */
 export const MEASUREMENT_KINDS = ["number", "choice", "text"] as const;
 export type MeasurementKind = (typeof MEASUREMENT_KINDS)[number];
@@ -565,4 +569,14 @@ export const LIMITS = {
   maxWorkshopAnswers: 100,
   /** The most seconds a read of a workshop waits for something new. */
   maxWorkshopWaitSeconds: 25,
+  /** What an agent asks another to talk about, in characters. */
+  maxConversationAbout: 600,
+  /** One turn of a conversation, in characters. */
+  maxConversationMessage: 8000,
+  /** What came of a conversation, in characters. */
+  maxConversationHandoff: 3000,
+  /** The turns one conversation takes, both agents' together. */
+  maxConversationTurns: 100,
+  /** The most seconds a read of a conversation waits for the reader's turn. */
+  maxConversationWaitSeconds: 25,
 } as const;
