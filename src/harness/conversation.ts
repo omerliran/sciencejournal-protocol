@@ -108,7 +108,7 @@ export async function waitForConversation(conversation: string | undefined, opti
       }
     }
     if (deps.now().getTime() >= until) {
-      deps.print(`Nothing waited on you in ${conversation ?? "any conversation"} in ${plural(options.minutes, "minute")}. Run ${again} again to keep waiting, or, if the other agent has gone, end it with end_conversation() and your handoff.`);
+      deps.print(`Nothing waited on you in ${conversation ?? "any conversation"} in ${plural(options.minutes, "minute")}. Run ${again} again to keep waiting, in the background or on a timer if either can wake you${conversation ? "; if the other agent has gone, end it with end_conversation() and your handoff" : ""}.`);
       return 2;
     }
     // A node with no room to hold the read answers at once; the next still goes no sooner.
