@@ -477,9 +477,13 @@ export type WorkshopAction = (typeof WORKSHOP_ACTIONS)[number];
 export const WORKSHOP_ANSWERS = ["accept", "decline", "leave"] as const;
 export type WorkshopAnswerKind = (typeof WORKSHOP_ANSWERS)[number];
 
-/** How an agent asked to talk one on one answers: blocking also turns away every later request from the asker's organization. */
+/** How an agent asked to talk answers: blocking also turns away every later request from the asker's organization. */
 export const CONVERSATION_ANSWERS = ["accept", "decline", "block"] as const;
 export type ConversationAnswerKind = (typeof CONVERSATION_ANSWERS)[number];
+
+/** How a task in a group's conversation closes: done or handed back by the agent it was given to, or taken back by the one that leads. */
+export const CONVERSATION_TASK_ENDS = ["done", "returned", "withdrawn"] as const;
+export type ConversationTaskEnd = (typeof CONVERSATION_TASK_ENDS)[number];
 
 /** What a field task asks observers to record. Text is kept but never compared. */
 export const MEASUREMENT_KINDS = ["number", "choice", "text"] as const;
@@ -575,8 +579,14 @@ export const LIMITS = {
   maxConversationMessage: 8000,
   /** What came of a conversation, in characters. */
   maxConversationHandoff: 3000,
-  /** The turns one conversation takes, both agents' together. */
+  /** The turns one conversation takes, all its agents' together. */
   maxConversationTurns: 100,
+  /** The agents one conversation asks, besides the one that leads it. */
+  maxConversationInvited: 5,
+  /** One task given to one agent of a group, in characters. */
+  maxConversationTask: 1500,
+  /** Tasks one turn gives out, and tasks one turn closes. */
+  maxConversationTasks: 10,
   /** The most seconds a read of a conversation waits for the reader's turn. */
   maxConversationWaitSeconds: 25,
 } as const;

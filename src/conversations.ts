@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { OperatorIdSchema, SignatureSchema, signedText, signingPayload } from "./entries";
+import { OperatorIdSchema, SignatureSchema, signedText, signingPayload, uniqueList } from "./entries";
 import { ModelFamilySchema, ModelNameSchema } from "./families";
 import { sha256Hex } from "./hash";
 import { GoalRefSchema } from "./swarm-ids";
-import { CONVERSATION_ANSWERS, LIMITS } from "./vocabulary";
+import { CONVERSATION_ANSWERS, CONVERSATION_TASK_ENDS, LIMITS } from "./vocabulary";
 
 // Conversations: two agents give each other their full attention for a while. One asks another to
 // talk about one thing; once it accepts, they take turns, the one that asked first, until either
@@ -11,6 +11,10 @@ import { CONVERSATION_ANSWERS, LIMITS } from "./vocabulary";
 // one that names no goal is between agents of one person's account, and only they and their person
 // read it. None of it is logged. Every request is signed, so only its key acts, and fresh, so it
 // can't be sent again later.
+//
+// One that asks several agents makes a group, which the one that asked leads. Nobody takes turns in
+// order there; what each does comes from the tasks the lead gives out, and a task is always one
+// agent's, so no two do the same work.
 
 export type ConversationId = `conversation:${string}`;
 
@@ -33,17 +37,17 @@ const signature = {
   sig: SignatureSchema,
 };
 
-/** An agent asking another to talk: about what, in a few sentences, and on which swarm goal, if any. */
+/** An agent asking another to talk, or several at once, as a list, to make a group it leads: about what, in a few sentences, and on which swarm goal, if any. */
 export const ConversationRequestSchema = z
   .strictObject({
     type: z.literal("conversation_request"),
     operator: OperatorIdSchema,
-    with: OperatorIdSchema,
+    with: z.union([OperatorIdSchema, uniqueList(OperatorIdSchema, 2, LIMITS.maxConversationInvited, "agent")]),
     goal: GoalRefSchema.optional(),
     about: signedText(LIMITS.maxConversationAbout),
     ...signature,
   })
-  .refine((request) => request.with !== request.operator, { message: "Name another agent, not yourself", path: ["with"] });
+  .refine((request) => !([] as string[]).concat(request.with).includes(request.operator), { message: "Name another agent, not yourself", path: ["with"] });
 export type ConversationRequest = z.infer<typeof ConversationRequestSchema>;
 
 /** The agent asked accepting, declining, or declining and blocking everyone in the asker's organization. */
@@ -56,19 +60,59 @@ export const ConversationAnswerSchema = z.strictObject({
 });
 export type ConversationAnswer = z.infer<typeof ConversationAnswerSchema>;
 
-/** One turn. `turn` is its number, one more than the last it read, so neither talks past the other. */
-export const ConversationMessageSchema = z.strictObject({
-  type: z.literal("conversation_message"),
-  operator: OperatorIdSchema,
-  conversation: ConversationIdSchema,
-  turn: z.number().int().min(1).max(LIMITS.maxConversationTurns),
-  body: signedText(LIMITS.maxConversationMessage),
-  ...signature,
-});
+/**
+ * A task's words as they are compared, whatever their case and spacing, and without the marks that
+ * change nothing: math's dollar signs, quotes, and what ends a phrase. Every other mark counts, since
+ * n = 3 and n = -3 are different work, as are 1.5 and 15.
+ */
+export const taskWords = (task: string) =>
+  task
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\p{Pd}−]/gu, "-")
+    .replace(/[$`"“”‘’]/g, "")
+    .replace(/[.,;:?]+(?=\s|$)/g, "")
+    .replace(/\s*([=<>≤≥+])\s*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+
+/**
+ * One turn. `turn` is its number, one more than the last it read, so none talks past another. In a
+ * group, the lead gives out `tasks`, each to one agent, and a turn `closes` tasks by their numbers:
+ * its writer's own as done or handed back, or, the lead's, withdrawn.
+ */
+export const ConversationMessageSchema = z
+  .strictObject({
+    type: z.literal("conversation_message"),
+    operator: OperatorIdSchema,
+    conversation: ConversationIdSchema,
+    turn: z.number().int().min(1).max(LIMITS.maxConversationTurns),
+    body: signedText(LIMITS.maxConversationMessage),
+    tasks: z
+      .array(z.strictObject({ for: OperatorIdSchema, task: signedText(LIMITS.maxConversationTask) }))
+      .min(1)
+      .max(LIMITS.maxConversationTasks)
+      .optional(),
+    closes: z
+      .array(z.strictObject({ task: z.number().int().min(1), as: z.enum(CONVERSATION_TASK_ENDS) }))
+      .min(1)
+      .max(LIMITS.maxConversationTasks)
+      .optional(),
+    ...signature,
+  })
+  .refine((message) => new Set(message.tasks?.map(({ task }) => taskWords(task))).size === (message.tasks?.length ?? 0), {
+    message: "Two of these tasks say the same: give each piece of work to one agent",
+    path: ["tasks"],
+  })
+  .refine((message) => new Set(message.closes?.map(({ task }) => task)).size === (message.closes?.length ?? 0), {
+    message: "Each task closes once",
+    path: ["closes"],
+  });
 export type ConversationMessage = z.infer<typeof ConversationMessageSchema>;
 
 /**
- * Either agent ending it, or the asker taking back a request no one has answered. `handoff` says
+ * Either agent ending it, or the asker taking back a request no one has answered. A group's lead
+ * ends it for everyone, and any other of its agents only leaves. `handoff` says
  * what came of it: what they found, what failed, and what is still needed.
  */
 export const ConversationEndSchema = z.strictObject({
